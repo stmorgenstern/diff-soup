@@ -596,18 +596,24 @@ def compile_program(
             fits.
     """
     resident = _resident_bytes()
+    stage = _stage_logger(entry, key)
     with _cache_requests() as cache:
         start = time.perf_counter()
+        stage("first call")
         points, inputs = _first_call(lanes, entry, key.chunk)
         kernel = placed_kernel(entry.program, key.mode, lanes.plan.mesh)
+        stage("trace")
         traced = kernel.trace(points, inputs, *_kept_jacobians(lanes, entry, key))
         traced_at = time.perf_counter()
+        stage("lower")
         lowered = traced.lower()
         fingerprint = hashlib.sha256(lowered.as_text().encode("utf-8")).hexdigest()
         lowered_at = time.perf_counter()
+        stage("compile")
         compiled = lowered.compile()
         needs = _device_bytes(compiled)
         compiled_at = time.perf_counter()
+        stage(f"compiled ({cache.word}; device bytes {needs})")
     device = lanes.plan.device
     budget = memory_budget(device, budget_share)
     if budget is not None and needs is not None and needs > budget:
@@ -635,6 +641,22 @@ def compile_program(
         lane_leaves=_lane_leaves(entry),
         record=record,
     )
+
+
+def _stage_logger(entry: Any, key: Any):
+    """A printer of the stages of one program's compile (``DIFF_SOUP_PREPARE_LOG=1`` in the environment), each line
+    with the time, the process, the bucket, the mode, the width and the persistent cache's write setting; a no-op
+    otherwise."""
+    import os
+
+    if os.environ.get("DIFF_SOUP_PREPARE_LOG", "") not in ("1", "true", "yes"):
+        return lambda what: None
+    writes = jax.config.jax_persistent_cache_min_compile_time_secs != float("inf")
+
+    def stage(what: str) -> None:
+        print(f"{time.strftime('%H:%M:%S')} prepare [{jax.process_index()}] bucket {int(entry.bucket.index)} mode "
+              f"{key.mode} width {int(key.chunk)} cache writes {'on' if writes else 'off'}: {what}", flush=True)
+    return stage
 
 
 def default_modes(lanes: BatchedLanes) -> tuple:
