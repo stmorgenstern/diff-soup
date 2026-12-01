@@ -1420,9 +1420,11 @@ def evaluate(
     before; a ``frozen`` request runs each unit on its kept Jacobian.
 
     Every unit first runs at the rung the request names (0 when it names
-    none). Then, while a unit has failed with a kind of ``retry_kinds``, is
-    below the last rung and has a nonzero rung-0 first step, those units are
-    run again at their next rung: rung ``r`` starts the solve from
+    none). Then, while a unit has failed with a kind of ``retry_kinds``, has a
+    rung it has not run at in this evaluation and has a nonzero rung-0 first
+    step, those units are run again at their next rung (after the last rung,
+    a unit that started above rung 0 wraps to rung 0 and climbs to just below
+    its starting rung): rung ``r`` starts the solve from
     ``retry_first_step_factors[r - 1]`` times the unit's rung-0 first step,
     the one its rung-0 result reports when it ran at rung 0 here, else the
     request's ``first_steps``. One such pass runs the members and lanes of
@@ -1589,15 +1591,25 @@ def evaluate(
         base = np.where(rung == 0, np.asarray(made, dtype=np.float64), base)
 
     tried: dict = {}
+    # The ladder climbs from the requested rung to the last; a unit that started above rung 0 and fails at the last
+    # rung then wraps to rung 0 and climbs again to just below the rung it started at, so that every rung is tried
+    # once (a lane that kept a high rung from an earlier point may solve at a lower one here).
+    top = factors.shape[0]
+    start = rung.copy()
+    wrapped = np.zeros(shape, dtype=bool)
     while True:
-        due = np.isin(kind, codes) & (rung < factors.shape[0]) & (base != 0.0)
+        at_top = rung >= top
+        after = np.where(at_top, 0, rung + 1)
+        left = np.where(at_top, (start > 0) & ~wrapped, ~(wrapped & (after >= start)))
+        due = np.isin(kind, codes) & left & (base != 0.0)
         if not np.any(due):
             break
         for row, column in np.argwhere(due):
             unit = (int(row), int(column))
             if unit not in tried:
                 tried[unit] = ([int(rung[unit])], [KINDS[int(kind[unit])]], [])
-        rung = np.where(due, rung + 1, rung)
+        wrapped = wrapped | (due & at_top)
+        rung = np.where(due, after, rung)
         again, walls, _, kept = run(
             np.flatnonzero(due.any(axis=1)), np.flatnonzero(due.any(axis=0)), rung, True
         )
