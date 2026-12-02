@@ -1080,6 +1080,21 @@ def _results(
                     size = int(np.prod(leaf_shape))
                     leaves.append(flat[offset : offset + size].reshape(leaf_shape).astype(dtype))
                     offset += size
+                broken = [
+                    (index, int((~np.isfinite(leaf)).sum()))
+                    for index, leaf in enumerate(leaves)
+                    if np.issubdtype(leaf.dtype, np.inexact) and not np.isfinite(leaf).all()
+                ]
+                if broken:
+                    # The sum hides which reply broke it: the lanes of this one are named here.
+                    print(
+                        f"diff-soup: a {mode} request's level sums from the reply of lanes "
+                        f"{list(ids)} hold non-finite entries (leaf index, count: {broken}; "
+                        f"costs {np.asarray(reply['cost']).tolist()}, rungs "
+                        f"{np.asarray(reply['rung']).tolist()})",
+                        file=sys.stderr,
+                        flush=True,
+                    )
                 # The partial tables of every process, added in rank order.
                 total = leaves if total is None else [a + b for a, b in zip(total, leaves)]
                 summed = (level_kind, tables.depth)
