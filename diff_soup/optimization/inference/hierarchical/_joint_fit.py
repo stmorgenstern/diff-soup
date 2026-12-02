@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import sys
 import time
 from collections.abc import Callable, Iterable, Mapping
 from numbers import Real
@@ -16,6 +17,7 @@ import numpy as np
 from jaxtyping import ArrayLike
 
 from diff_soup._distributed import any_process, assert_decision, is_primary
+from diff_soup.optimization.inference.engine._executor import take_nonfinite_replies
 from diff_soup.optimization.inference.fitting._trial import trial_is_valid
 from diff_soup.optimization.inference.fitting.callbacks import StopFit
 from diff_soup.optimization.inference.fitting.result import (
@@ -256,6 +258,18 @@ def _model_decrease(system, gradient, coordinates, step) -> jax.Array:
 # The largest system whose dense matrix ``_no_step_report`` decomposes on the host.
 _REPORT_DENSE_LIMIT = 6000
 
+# How many times a request of every lane is made again when its shared block is not finite.
+SHARED_REPEATS = 2
+
+
+def _nonfinite_shared_columns(system: elimination.LevelSystem) -> int:
+    """The number of the shared block's columns whose matrix row or gradient entry is not finite."""
+    root = np.asarray(system.root)
+    gradient = np.asarray(system.root_gradient)
+    if not root.size:
+        return 0
+    return int((~np.isfinite(root).all(axis=1) | ~np.isfinite(gradient)).sum())
+
 
 def _no_step_report(
     system: elimination.LevelSystem,
@@ -394,6 +408,8 @@ class _JointFit:
         self.route = route
         self.callbacks = tuple(solver.callbacks) + callbacks if is_primary() else ()
         self.work = _Work(route)
+        # The attempt the loop is in: -1 before the first, at the start's request.
+        self.at_attempt = -1
         # The mode whose matrix the attempts step on: the Gauss-Newton blocks, or the
         # exact Hessian under hessian="true".
         self.matrix = "hessian" if solver.hessian == "true" else "blocks"
@@ -429,6 +445,54 @@ class _JointFit:
         else:
             self.work.value += 1
         return results
+
+    def finite_shared(
+        self,
+        mode: str,
+        point: np.ndarray,
+        results: Any,
+        system: elimination.LevelSystem,
+        attempt: int,
+    ) -> tuple:
+        """``results`` and ``system`` of a request of every lane, made again while the shared block is not finite.
+
+        At most ``SHARED_REPEATS`` repeats of the request in ``mode`` at ``point``,
+        each one line on standard error (the attempt, the repeat, the shared block's
+        non-finite columns, and the engine's lines naming the replies that held
+        non-finite sums) and one row of the attempt's record (``shared_repeats``).
+        A repeat in which a lane of nonzero weight fails is dropped and the
+        repeats end. Returns the last request's results and system; their shared
+        block can still be not finite, and the attempt then raises with its
+        report. A finite block is returned as it is.
+        """
+        route = self.route
+        for repeat in range(1, SHARED_REPEATS + 1):
+            columns = _nonfinite_shared_columns(system)
+            if not columns:
+                break
+            engine = "; ".join(take_nonfinite_replies()) or "no reply was named"
+            print(
+                f"diff-soup: TrustRegion attempt {attempt}: the shared block of a {mode} request "
+                f"of every lane is not finite in {columns} of its "
+                f"{int(np.asarray(system.root).shape[0])} columns; repeat {repeat} of "
+                f"{SHARED_REPEATS}; the engine: {engine}",
+                file=sys.stderr,
+                flush=True,
+            )
+            self.work.attempt_repeats.append((attempt, repeat, columns, engine))
+            again = self.evaluate(mode, point)
+            failures, _ = route.weigh(route.failures(again))
+            if failures:
+                print(
+                    f"diff-soup: TrustRegion attempt {attempt}: repeat {repeat}'s lane(s) "
+                    f"{_failures_text(failures)} failed; the first request is kept",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                break
+            results, system = again, route.system(again, point)
+        take_nonfinite_replies()
+        return results, system
 
     def resolve(
         self, point: np.ndarray, raised: np.ndarray, before: np.ndarray, lane_costs: np.ndarray
@@ -489,6 +553,7 @@ class _JointFit:
             )
         self.work.record(self.work.attempts, ignored, inner=False)
         system = route.system(results, point)
+        results, system = self.finite_shared(self.matrix, point, results, system, self.at_attempt)
         self.work.held = system.held
         # The point becomes the current one: the gradient floor's bound reads its lanes.
         self.floor.current = self.floor.record(results)
@@ -1197,6 +1262,7 @@ class _JointFit:
         made = False
         stop = None
         for attempt in range(start_attempt, int(solver.max_steps)):
+            self.at_attempt = attempt
             if made:
                 proposal = self.propose(system, loop, previous)
             if int(proposal.previous_stop):

@@ -95,6 +95,21 @@ from diff_soup.optimization.inference.engine._transport import Transport
 WIRE_BUDGET: int = 1 << 30
 """The bytes of partial tables process 0 receives for one group of members, at most."""
 
+NONFINITE_REPLIES: list[str] = []
+"""The lines naming replies whose level sums held non-finite entries, since the fit last took them.
+
+Process 0 adds one per such reply (and prints it on standard error); a fit that repeats a
+request takes them with ``take_nonfinite_replies``.
+"""
+
+
+def take_nonfinite_replies() -> tuple[str, ...]:
+    """The lines of ``NONFINITE_REPLIES``, which is emptied."""
+    lines = tuple(NONFINITE_REPLIES)
+    NONFINITE_REPLIES.clear()
+    return lines
+
+
 _REDUCED = ("blocks", "hessian", "gradient", "frozen")
 _WORK = ("accepts", "rejects", "trial_steps", "newton_iters", "jac_refreshes", "factorizations",
          "first_step")  # fmt: skip
@@ -1027,6 +1042,7 @@ def _results(
     start = 0
     for count, replies in parts:
         total = None
+        reply_broken = False
         here = slice(start, start + count)
         for reply, arrays in replies:
             ids = reply.get("lane_ids", ())
@@ -1087,17 +1103,32 @@ def _results(
                 ]
                 if broken:
                     # The sum hides which reply broke it: the lanes of this one are named here.
-                    print(
+                    line = (
                         f"diff-soup: a {mode} request's level sums from the reply of lanes "
                         f"{list(ids)} hold non-finite entries (leaf index, count: {broken}; "
                         f"costs {np.asarray(reply['cost']).tolist()}, rungs "
-                        f"{np.asarray(reply['rung']).tolist()})",
-                        file=sys.stderr,
-                        flush=True,
+                        f"{np.asarray(reply['rung']).tolist()})"
                     )
+                    NONFINITE_REPLIES.append(line)
+                    print(line, file=sys.stderr, flush=True)
+                    reply_broken = True
                 # The partial tables of every process, added in rank order.
                 total = leaves if total is None else [a + b for a, b in zip(total, leaves)]
                 summed = (level_kind, tables.depth)
+        if total is not None and not reply_broken:
+            summed_broken = [
+                (index, int((~np.isfinite(leaf)).sum()))
+                for index, leaf in enumerate(total)
+                if np.issubdtype(leaf.dtype, np.inexact) and not np.isfinite(leaf).all()
+            ]
+            if summed_broken:
+                # Every reply was finite: the sum itself is not.
+                line = (
+                    f"diff-soup: the sum of a {mode} request's finite replies holds non-finite "
+                    f"entries (leaf index, count: {summed_broken})"
+                )
+                NONFINITE_REPLIES.append(line)
+                print(line, file=sys.stderr, flush=True)
         group_sums.append((total, count))
         start += count
     levels = None
