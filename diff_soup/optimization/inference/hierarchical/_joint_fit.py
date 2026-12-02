@@ -523,23 +523,46 @@ class _JointFit:
         return {}
 
     def shared_block_lanes(self, system: elimination.LevelSystem, point: np.ndarray) -> str:
-        """Which lanes make the shared block's non-finite entries at ``point``, or ``""`` when it has none.
+        """Where the shared block's non-finite entries at ``point`` come from, or ``""`` when it has none.
 
         The shared block sums every lane's rows, so a member's flags cannot say which lane
-        broke it: each lane is asked alone in the matrix's mode, at the rung it holds, and
-        the shared columns its own system leaves non-finite are named. One request per
-        lane; a lane whose request fails is named with the failure.
+        broke it. Said here: how many of the block's matrix entries, diagonal entries and
+        gradient entries are not finite; whether a second request of every lane in the
+        matrix's mode gives a finite block; and each lane asked alone (at the rung it
+        holds), the shared columns its own system leaves non-finite, its largest shared
+        entry, and whether the sum of the lanes' blocks asked alone is finite. One request
+        of every lane and one per lane.
         """
-        root_bad = ~np.isfinite(np.asarray(system.root)).all(axis=1) | ~np.isfinite(
-            np.asarray(system.root_gradient)
-        )
-        if not root_bad.any() or len(self.route.ids) < 2:
+        root = np.asarray(system.root)
+        root_gradient = np.asarray(system.root_gradient)
+        if np.isfinite(root).all() and np.isfinite(root_gradient).all():
             return ""
         route = self.route
         names = np.full((int(np.asarray(system.point).shape[0]),), "?", dtype=object)
         for name, columns in zip(route.view.param_group_names, route.view.param_group_cols):
             names[np.asarray(list(columns), dtype=np.int64)] = str(name)
-        found = []
+        lines = [
+            f"the shared block holds {int((~np.isfinite(root)).sum())} non-finite matrix entries "
+            f"of {root.size} ({int((~np.isfinite(np.diag(root))).sum())} on its diagonal) and "
+            f"{int((~np.isfinite(root_gradient)).sum())} non-finite gradient entries"
+        ]
+        try:
+            again = route.system(
+                route.evaluate(self.matrix, point, **self.work.request(None)), point
+            )
+            finite = bool(
+                np.isfinite(np.asarray(again.root)).all()
+                and np.isfinite(np.asarray(again.root_gradient)).all()
+            )
+            lines.append(
+                "a second request of every lane gives a "
+                + ("finite shared block" if finite else "shared block that is again not finite")
+            )
+        except Exception as error:  # noqa: BLE001  (a report: the failure is named)
+            lines.append(f"a second request of every lane failed: {type(error).__name__}: {error}")
+        if len(route.ids) < 2:
+            return "; ".join(lines)
+        found, total = [], None
         for lane in route.ids:
             try:
                 results = route.evaluate(self.matrix, point, **self.work.request((lane,)))
@@ -547,15 +570,24 @@ class _JointFit:
             except Exception as error:  # noqa: BLE001  (a report: the lane's failure is named)
                 found.append(f"{lane} (its request failed: {type(error).__name__}: {error})")
                 continue
-            bad = ~np.isfinite(np.asarray(own.root)).all(axis=1) | ~np.isfinite(
-                np.asarray(own.root_gradient)
-            )
+            own_root = np.asarray(own.root)
+            own_gradient = np.asarray(own.root_gradient)
+            total = own_root if total is None else total + own_root
+            bad = ~np.isfinite(own_root).all(axis=1) | ~np.isfinite(own_gradient)
+            with np.errstate(all="ignore"):
+                largest = float(np.nanmax(np.abs(own_root))) if own_root.size else 0.0
+            text = f"{lane}: largest shared entry {largest:.3e}"
             if bad.any():
                 groups = sorted({str(names[column]) for column in np.flatnonzero(bad)})
-                found.append(f"{lane} ({int(bad.sum())} shared columns: {', '.join(groups)})")
-        return "the lanes asked alone whose shared rows are not finite: " + (
-            "; ".join(found) if found else "none (only their sum is not finite)"
-        )
+                text += f", {int(bad.sum())} non-finite shared columns ({', '.join(groups)})"
+            found.append(text)
+        lines.append("each lane asked alone: " + "; ".join(found))
+        if total is not None:
+            lines.append(
+                "the sum of their shared matrices (each with the priors' rows) is "
+                + ("finite" if np.isfinite(total).all() else "not finite")
+            )
+        return "; ".join(lines)
 
     def record(self, rho: float, lam: float, accepted: bool, trial: np.ndarray, failures: tuple):
         """The attempt just made (or the start), as the ``record.*`` entries of the state."""
