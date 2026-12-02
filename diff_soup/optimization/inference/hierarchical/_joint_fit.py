@@ -253,6 +253,127 @@ def _model_decrease(system, gradient, coordinates, step) -> jax.Array:
     return -(gradient @ step + 0.5 * quadratic)
 
 
+# The largest system whose dense matrix ``_no_step_report`` decomposes on the host.
+_REPORT_DENSE_LIMIT = 6000
+
+
+def _no_step_report(
+    system: elimination.LevelSystem,
+    scale: np.ndarray,
+    radius: float,
+    group_names: Iterable,
+    group_cols: Iterable,
+    rows: bool,
+) -> str:
+    """Why an attempt found no step: what the system at the current point holds, on the host.
+
+    Names the blocks with a non-finite entry (the shared block, each level's
+    members, their couplings and gradients) by joint column and parameter
+    group, the scale's range, and, for a finite system of at most
+    ``_REPORT_DENSE_LIMIT`` columns, the scaled matrix's extreme eigenvalues,
+    the scaled gradient's norm, and whether the solve at zero damping is
+    finite. ``rows`` says whether the attempt solved under member or
+    inequality rows, where an unrefined solve also fails the attempt.
+    """
+    names = np.full((int(np.asarray(system.point).shape[0]),), "?", dtype=object)
+    for name, columns in zip(group_names, group_cols):
+        names[np.asarray(list(columns), dtype=np.int64)] = str(name)
+
+    def grouped(columns) -> str:
+        columns = np.unique(np.asarray(columns, dtype=np.int64))
+        counts: dict = {}
+        for column in columns:
+            counts.setdefault(names[column], []).append(int(column))
+        return "; ".join(
+            f"{name} (columns {cols[:6]}{' ...' if len(cols) > 6 else ''}, {len(cols)} in all)"
+            for name, cols in counts.items()
+        )
+
+    counts, widths = system.counts, system.widths
+    offsets = np.concatenate(
+        [[0, widths[0]], widths[0] + np.cumsum([c * w for c, w in zip(counts, widths[1:])])]
+    ).astype(np.int64)
+    lines = []
+    bad: list = []
+    root = np.asarray(system.root)
+    root_gradient = np.asarray(system.root_gradient)
+    root_bad = ~np.isfinite(root).all(axis=1) | ~np.isfinite(root_gradient)
+    if root_bad.any():
+        bad.extend(np.flatnonzero(root_bad))
+        lines.append(
+            f"the shared block's matrix or gradient is not finite in {int(root_bad.sum())} of its "
+            f"{widths[0]} columns: {grouped(np.flatnonzero(root_bad))}"
+        )
+    for level in range(1, system.depth + 1):
+        if not widths[level]:
+            continue
+        width = int(widths[level])
+        parts = {
+            "gradient": ~np.isfinite(np.asarray(system.gradient[level])),
+            "diagonal block": ~np.isfinite(np.asarray(system.diagonal[level])).all(axis=2),
+        }
+        for above in range(level):
+            if widths[above] and system.cross[level][above] is not None:
+                parts[f"coupling to level {above}"] = ~np.isfinite(
+                    np.asarray(system.cross[level][above])
+                ).all(axis=2)
+        for what, flags in parts.items():
+            if flags.any():
+                nodes, own = np.nonzero(flags)
+                columns = offsets[level] + nodes * width + own
+                bad.extend(columns)
+                lines.append(
+                    f"level {level}'s {what} is not finite at member(s) "
+                    f"{np.unique(nodes).tolist()}: {grouped(columns)}"
+                )
+    scale = np.asarray(scale, dtype=np.float64)
+    finite_scale = np.isfinite(scale) & (scale > 0.0)
+    if not finite_scale.all():
+        lines.append(
+            f"the scale is not finite and positive in {int((~finite_scale).sum())} columns: "
+            f"{grouped(np.flatnonzero(~finite_scale))}"
+        )
+    if finite_scale.any():
+        low, high = (
+            int(np.flatnonzero(finite_scale)[np.argmin(scale[finite_scale])]),
+            int(np.flatnonzero(finite_scale)[np.argmax(scale[finite_scale])]),
+        )
+        lines.append(
+            f"the scale (the root of the matrix's diagonal, the largest so far) runs from "
+            f"{scale[low]:.3e} ({names[low]}, column {low}) to {scale[high]:.3e} "
+            f"({names[high]}, column {high})"
+        )
+    if not bad and finite_scale.all() and scale.size <= _REPORT_DENSE_LIMIT:
+        matrix, gradient = elimination.level_dense(system)
+        free = ~np.asarray(system.fixed_mask, dtype=bool)
+        scaled = (matrix / scale[:, None] / scale[None, :])[np.ix_(free, free)]
+        scaled_gradient = (gradient / scale)[free]
+        values = np.linalg.eigvalsh(0.5 * (scaled + scaled.T))
+        with np.errstate(all="ignore"):
+            zero = np.linalg.solve(scaled, -scaled_gradient) if values[0] > 0.0 else None
+        lines.append(
+            f"the system is finite; the scaled matrix's eigenvalues run from {values[0]:.3e} to "
+            f"{values[-1]:.3e}, the scaled gradient's norm is {np.linalg.norm(scaled_gradient):.3e} "
+            f"(radius {radius:.4g}); the solve at zero damping is "
+            + (
+                "not made (the matrix is not positive definite)"
+                if zero is None
+                else f"{'finite' if np.all(np.isfinite(zero)) else 'not finite'}, of norm "
+                f"{np.linalg.norm(zero):.3e}"
+            )
+        )
+    elif not bad and finite_scale.all():
+        lines.append(f"the system is finite ({scale.size} columns: not decomposed here)")
+    lines.append(
+        "the attempt solved under member or inequality rows, whose solve also fails when it does "
+        "not refine to rounding"
+        if rows
+        else "the attempt had no member or inequality rows: its multiplier search found no "
+        "finite step inside the radius"
+    )
+    return "; ".join(lines)
+
+
 class _JointFit:
     """One trust region over every coordinate of the levels."""
 
@@ -1016,10 +1137,17 @@ class _JointFit:
                     work.solves += 1
                 break
             if bool(proposal.failed):
+                report = _no_step_report(
+                    system,
+                    np.asarray(proposal.scale),
+                    float(loop.radius),
+                    route.view.param_group_names,
+                    route.view.param_group_cols,
+                    rows=self.rows is not None or system.member_rows is not None,
+                )
                 raise ValueError(
-                    "TrustRegion could not bracket a finite Gauss-Newton trust-region step (or "
-                    "the solve under its inequality rows did not refine to rounding); improve "
-                    "parameter scaling."
+                    f"TrustRegion found no finite Gauss-Newton step at attempt {attempt}, radius "
+                    f"{float(loop.radius):.4g}: {report}."
                 )
             work.solves += int(proposal.solves)
             trial = np.asarray(proposal.trial)
