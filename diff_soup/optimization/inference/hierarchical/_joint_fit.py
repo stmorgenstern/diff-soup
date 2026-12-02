@@ -258,9 +258,6 @@ def _model_decrease(system, gradient, coordinates, step) -> jax.Array:
 # The largest system whose dense matrix ``_no_step_report`` decomposes on the host.
 _REPORT_DENSE_LIMIT = 6000
 
-# How many times a request of every lane is made again when its shared block is not finite.
-SHARED_REPEATS = 2
-
 
 def _nonfinite_shared_columns(system: elimination.LevelSystem) -> int:
     """The number of the shared block's columns whose matrix row or gradient entry is not finite."""
@@ -456,7 +453,7 @@ class _JointFit:
     ) -> tuple:
         """``results`` and ``system`` of a request of every lane, made again while the shared block is not finite.
 
-        At most ``SHARED_REPEATS`` repeats of the request in ``mode`` at ``point``,
+        At most ``solver.shared_repeats`` repeats of the request in ``mode`` at ``point``,
         each one line on standard error (the attempt, the repeat, the shared block's
         non-finite columns, and the engine's lines naming the replies that held
         non-finite sums) and one row of the attempt's record (``shared_repeats``).
@@ -466,7 +463,8 @@ class _JointFit:
         report. A finite block is returned as it is.
         """
         route = self.route
-        for repeat in range(1, SHARED_REPEATS + 1):
+        most = int(self.solver.shared_repeats)
+        for repeat in range(1, most + 1):
             columns = _nonfinite_shared_columns(system)
             if not columns:
                 break
@@ -475,7 +473,7 @@ class _JointFit:
                 f"diff-soup: TrustRegion attempt {attempt}: the shared block of a {mode} request "
                 f"of every lane is not finite in {columns} of its "
                 f"{int(np.asarray(system.root).shape[0])} columns; repeat {repeat} of "
-                f"{SHARED_REPEATS}; the engine: {engine}",
+                f"{most}; the engine: {engine}",
                 file=sys.stderr,
                 flush=True,
             )
