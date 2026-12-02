@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import sys
 import time
 from collections.abc import Callable, Iterable, Mapping
 from numbers import Real
@@ -16,6 +17,7 @@ import numpy as np
 from jaxtyping import ArrayLike
 
 from diff_soup._distributed import any_process, assert_decision, is_primary
+from diff_soup.optimization.inference.engine._executor import take_nonfinite_replies
 from diff_soup.optimization.inference.fitting._trial import trial_is_valid
 from diff_soup.optimization.inference.fitting.callbacks import StopFit
 from diff_soup.optimization.inference.fitting.result import (
@@ -253,6 +255,148 @@ def _model_decrease(system, gradient, coordinates, step) -> jax.Array:
     return -(gradient @ step + 0.5 * quadratic)
 
 
+# The largest system whose dense matrix ``_no_step_report`` decomposes on the host.
+_REPORT_DENSE_LIMIT = 6000
+
+# How many times a request of every lane is made again when its shared block is not finite.
+SHARED_REPEATS = 2
+
+
+def _nonfinite_shared_columns(system: elimination.LevelSystem) -> int:
+    """The number of the shared block's columns whose matrix row or gradient entry is not finite."""
+    root = np.asarray(system.root)
+    gradient = np.asarray(system.root_gradient)
+    if not root.size:
+        return 0
+    return int((~np.isfinite(root).all(axis=1) | ~np.isfinite(gradient)).sum())
+
+
+def _no_step_report(
+    system: elimination.LevelSystem,
+    scale: np.ndarray,
+    radius: float,
+    group_names: Iterable,
+    group_cols: Iterable,
+    rows: bool,
+) -> str:
+    """Why an attempt found no step: what the system at the current point holds, on the host.
+
+    Names the blocks with a non-finite entry (the shared block, each level's
+    members, their couplings and gradients) by joint column and parameter
+    group, the scale's range, and, for a finite system of at most
+    ``_REPORT_DENSE_LIMIT`` columns, the scaled matrix's extreme eigenvalues,
+    the scaled gradient's norm, and whether the solve at zero damping is
+    finite. ``rows`` says whether the attempt solved under member or
+    inequality rows, where an unrefined solve also fails the attempt.
+    """
+    names = np.full((int(np.asarray(system.point).shape[0]),), "?", dtype=object)
+    for name, columns in zip(group_names, group_cols):
+        names[np.asarray(list(columns), dtype=np.int64)] = str(name)
+
+    def grouped(columns) -> str:
+        columns = np.unique(np.asarray(columns, dtype=np.int64))
+        counts: dict = {}
+        for column in columns:
+            counts.setdefault(names[column], []).append(int(column))
+        return "; ".join(
+            f"{name} (columns {cols[:6]}{' ...' if len(cols) > 6 else ''}, {len(cols)} in all)"
+            for name, cols in counts.items()
+        )
+
+    counts, widths = system.counts, system.widths
+    offsets = np.concatenate(
+        [[0, widths[0]], widths[0] + np.cumsum([c * w for c, w in zip(counts, widths[1:])])]
+    ).astype(np.int64)
+    lines = []
+    bad: list = []
+    root = np.asarray(system.root)
+    root_gradient = np.asarray(system.root_gradient)
+    root_bad = ~np.isfinite(root).all(axis=1) | ~np.isfinite(root_gradient)
+    if root_bad.any():
+        bad.extend(np.flatnonzero(root_bad))
+        lines.append(
+            f"the shared block's matrix or gradient is not finite in {int(root_bad.sum())} of its "
+            f"{widths[0]} columns: {grouped(np.flatnonzero(root_bad))}"
+        )
+    for level in range(1, system.depth + 1):
+        if not widths[level]:
+            continue
+        width = int(widths[level])
+        parts = {
+            "gradient": ~np.isfinite(np.asarray(system.gradient[level])),
+            "diagonal block": ~np.isfinite(np.asarray(system.diagonal[level])).all(axis=2),
+        }
+        for above in range(level):
+            if widths[above] and system.cross[level][above] is not None:
+                parts[f"coupling to level {above}"] = ~np.isfinite(
+                    np.asarray(system.cross[level][above])
+                ).all(axis=2)
+        for what, flags in parts.items():
+            if flags.any():
+                nodes, own = np.nonzero(flags)
+                columns = offsets[level] + nodes * width + own
+                bad.extend(columns)
+                lines.append(
+                    f"level {level}'s {what} is not finite at member(s) "
+                    f"{np.unique(nodes).tolist()}: {grouped(columns)}"
+                )
+    scale = np.asarray(scale, dtype=np.float64)
+    finite_scale = np.isfinite(scale) & (scale > 0.0)
+    if not finite_scale.all():
+        lines.append(
+            f"the scale is not finite and positive in {int((~finite_scale).sum())} columns: "
+            f"{grouped(np.flatnonzero(~finite_scale))}"
+        )
+    if finite_scale.any():
+        low, high = (
+            int(np.flatnonzero(finite_scale)[np.argmin(scale[finite_scale])]),
+            int(np.flatnonzero(finite_scale)[np.argmax(scale[finite_scale])]),
+        )
+        lines.append(
+            f"the scale (the root of the matrix's diagonal, the largest so far) runs from "
+            f"{scale[low]:.3e} ({names[low]}, column {low}) to {scale[high]:.3e} "
+            f"({names[high]}, column {high})"
+        )
+    if not bad and finite_scale.all() and scale.size <= _REPORT_DENSE_LIMIT:
+        matrix, gradient = elimination.level_dense(system)
+        free = ~np.asarray(system.fixed_mask, dtype=bool)
+        scaled = (matrix / scale[:, None] / scale[None, :])[np.ix_(free, free)]
+        scaled_gradient = (gradient / scale)[free]
+        values = np.linalg.eigvalsh(0.5 * (scaled + scaled.T))
+        with np.errstate(all="ignore"):
+            zero = np.linalg.solve(scaled, -scaled_gradient) if values[0] > 0.0 else None
+            # For J^T W J and J^T W r (and a prior's rows alike), |g_i| <= sqrt(H_ii) sqrt(2 cost).
+            ratio = np.abs(gradient) / np.sqrt(np.abs(np.diag(matrix)))
+        ratio = np.where(free & np.isfinite(ratio), ratio, 0.0)
+        top = int(np.argmax(ratio))
+        lines.append(
+            f"the largest |g_i| / sqrt(H_ii) is {ratio[top]:.3e} ({names[top]}, column {top}); for "
+            f"a Gauss-Newton matrix and its gradient it is at most sqrt(2 x cost) = "
+            f"{np.sqrt(2.0 * max(float(system.cost), 0.0)):.3e}"
+        )
+        lines.append(
+            f"the system is finite; the scaled matrix's eigenvalues run from {values[0]:.3e} to "
+            f"{values[-1]:.3e}, the scaled gradient's norm is {np.linalg.norm(scaled_gradient):.3e} "
+            f"(radius {radius:.4g}); the solve at zero damping is "
+            + (
+                "not made (the matrix is not positive definite)"
+                if zero is None
+                else f"{'finite' if np.all(np.isfinite(zero)) else 'not finite'}, of norm "
+                f"{np.linalg.norm(zero):.3e}"
+            )
+        )
+    elif not bad and finite_scale.all():
+        lines.append(f"the system is finite ({scale.size} columns: not decomposed here)")
+    lines.append(
+        "the attempt solved under member or inequality rows, whose solve also fails when it does "
+        "not refine to rounding"
+        if rows
+        else "the attempt had no member or inequality rows: its multiplier search found no "
+        "finite step inside the radius"
+    )
+    return "; ".join(lines)
+
+
 class _JointFit:
     """One trust region over every coordinate of the levels."""
 
@@ -264,6 +408,8 @@ class _JointFit:
         self.route = route
         self.callbacks = tuple(solver.callbacks) + callbacks if is_primary() else ()
         self.work = _Work(route)
+        # The attempt the loop is in: -1 before the first, at the start's request.
+        self.at_attempt = -1
         # The mode whose matrix the attempts step on: the Gauss-Newton blocks, or the
         # exact Hessian under hessian="true".
         self.matrix = "hessian" if solver.hessian == "true" else "blocks"
@@ -299,6 +445,54 @@ class _JointFit:
         else:
             self.work.value += 1
         return results
+
+    def finite_shared(
+        self,
+        mode: str,
+        point: np.ndarray,
+        results: Any,
+        system: elimination.LevelSystem,
+        attempt: int,
+    ) -> tuple:
+        """``results`` and ``system`` of a request of every lane, made again while the shared block is not finite.
+
+        At most ``SHARED_REPEATS`` repeats of the request in ``mode`` at ``point``,
+        each one line on standard error (the attempt, the repeat, the shared block's
+        non-finite columns, and the engine's lines naming the replies that held
+        non-finite sums) and one row of the attempt's record (``shared_repeats``).
+        A repeat in which a lane of nonzero weight fails is dropped and the
+        repeats end. Returns the last request's results and system; their shared
+        block can still be not finite, and the attempt then raises with its
+        report. A finite block is returned as it is.
+        """
+        route = self.route
+        for repeat in range(1, SHARED_REPEATS + 1):
+            columns = _nonfinite_shared_columns(system)
+            if not columns:
+                break
+            engine = "; ".join(take_nonfinite_replies()) or "no reply was named"
+            print(
+                f"diff-soup: TrustRegion attempt {attempt}: the shared block of a {mode} request "
+                f"of every lane is not finite in {columns} of its "
+                f"{int(np.asarray(system.root).shape[0])} columns; repeat {repeat} of "
+                f"{SHARED_REPEATS}; the engine: {engine}",
+                file=sys.stderr,
+                flush=True,
+            )
+            self.work.attempt_repeats.append((attempt, repeat, columns, engine))
+            again = self.evaluate(mode, point)
+            failures, _ = route.weigh(route.failures(again))
+            if failures:
+                print(
+                    f"diff-soup: TrustRegion attempt {attempt}: repeat {repeat}'s lane(s) "
+                    f"{_failures_text(failures)} failed; the first request is kept",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                break
+            results, system = again, route.system(again, point)
+        take_nonfinite_replies()
+        return results, system
 
     def resolve(
         self, point: np.ndarray, raised: np.ndarray, before: np.ndarray, lane_costs: np.ndarray
@@ -359,6 +553,7 @@ class _JointFit:
             )
         self.work.record(self.work.attempts, ignored, inner=False)
         system = route.system(results, point)
+        results, system = self.finite_shared(self.matrix, point, results, system, self.at_attempt)
         self.work.held = system.held
         # The point becomes the current one: the gradient floor's bound reads its lanes.
         self.floor.current = self.floor.record(results)
@@ -391,6 +586,73 @@ class _JointFit:
     def nested_entries(self) -> dict:
         """The entries of the state that only the nested mode has (none here)."""
         return {}
+
+    def shared_block_lanes(self, system: elimination.LevelSystem, point: np.ndarray) -> str:
+        """Where the shared block's non-finite entries at ``point`` come from, or ``""`` when it has none.
+
+        The shared block sums every lane's rows, so a member's flags cannot say which lane
+        broke it. Said here: how many of the block's matrix entries, diagonal entries and
+        gradient entries are not finite; whether a second request of every lane in the
+        matrix's mode gives a finite block; and each lane asked alone (at the rung it
+        holds), the shared columns its own system leaves non-finite, its largest shared
+        entry, and whether the sum of the lanes' blocks asked alone is finite. One request
+        of every lane and one per lane.
+        """
+        root = np.asarray(system.root)
+        root_gradient = np.asarray(system.root_gradient)
+        if np.isfinite(root).all() and np.isfinite(root_gradient).all():
+            return ""
+        route = self.route
+        names = np.full((int(np.asarray(system.point).shape[0]),), "?", dtype=object)
+        for name, columns in zip(route.view.param_group_names, route.view.param_group_cols):
+            names[np.asarray(list(columns), dtype=np.int64)] = str(name)
+        lines = [
+            f"the shared block holds {int((~np.isfinite(root)).sum())} non-finite matrix entries "
+            f"of {root.size} ({int((~np.isfinite(np.diag(root))).sum())} on its diagonal) and "
+            f"{int((~np.isfinite(root_gradient)).sum())} non-finite gradient entries"
+        ]
+        try:
+            again = route.system(
+                route.evaluate(self.matrix, point, **self.work.request(None)), point
+            )
+            finite = bool(
+                np.isfinite(np.asarray(again.root)).all()
+                and np.isfinite(np.asarray(again.root_gradient)).all()
+            )
+            lines.append(
+                "a second request of every lane gives a "
+                + ("finite shared block" if finite else "shared block that is again not finite")
+            )
+        except Exception as error:  # noqa: BLE001  (a report: the failure is named)
+            lines.append(f"a second request of every lane failed: {type(error).__name__}: {error}")
+        if len(route.ids) < 2:
+            return "; ".join(lines)
+        found, total = [], None
+        for lane in route.ids:
+            try:
+                results = route.evaluate(self.matrix, point, **self.work.request((lane,)))
+                own = route.system(results, point)
+            except Exception as error:  # noqa: BLE001  (a report: the lane's failure is named)
+                found.append(f"{lane} (its request failed: {type(error).__name__}: {error})")
+                continue
+            own_root = np.asarray(own.root)
+            own_gradient = np.asarray(own.root_gradient)
+            total = own_root if total is None else total + own_root
+            bad = ~np.isfinite(own_root).all(axis=1) | ~np.isfinite(own_gradient)
+            with np.errstate(all="ignore"):
+                largest = float(np.nanmax(np.abs(own_root))) if own_root.size else 0.0
+            text = f"{lane}: largest shared entry {largest:.3e}"
+            if bad.any():
+                groups = sorted({str(names[column]) for column in np.flatnonzero(bad)})
+                text += f", {int(bad.sum())} non-finite shared columns ({', '.join(groups)})"
+            found.append(text)
+        lines.append("each lane asked alone: " + "; ".join(found))
+        if total is not None:
+            lines.append(
+                "the sum of their shared matrices (each with the priors' rows) is "
+                + ("finite" if np.isfinite(total).all() else "not finite")
+            )
+        return "; ".join(lines)
 
     def record(self, rho: float, lam: float, accepted: bool, trial: np.ndarray, failures: tuple):
         """The attempt just made (or the start), as the ``record.*`` entries of the state."""
@@ -1000,6 +1262,7 @@ class _JointFit:
         made = False
         stop = None
         for attempt in range(start_attempt, int(solver.max_steps)):
+            self.at_attempt = attempt
             if made:
                 proposal = self.propose(system, loop, previous)
             if int(proposal.previous_stop):
@@ -1016,10 +1279,20 @@ class _JointFit:
                     work.solves += 1
                 break
             if bool(proposal.failed):
+                report = _no_step_report(
+                    system,
+                    np.asarray(proposal.scale),
+                    float(loop.radius),
+                    route.view.param_group_names,
+                    route.view.param_group_cols,
+                    rows=self.rows is not None or system.member_rows is not None,
+                )
+                lanes = self.shared_block_lanes(system, np.asarray(loop.point))
+                if lanes:
+                    report = f"{report}; {lanes}"
                 raise ValueError(
-                    "TrustRegion could not bracket a finite Gauss-Newton trust-region step (or "
-                    "the solve under its inequality rows did not refine to rounding); improve "
-                    "parameter scaling."
+                    f"TrustRegion found no finite Gauss-Newton step at attempt {attempt}, radius "
+                    f"{float(loop.radius):.4g}: {report}."
                 )
             work.solves += int(proposal.solves)
             trial = np.asarray(proposal.trial)

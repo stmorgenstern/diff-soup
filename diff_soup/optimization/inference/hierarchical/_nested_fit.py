@@ -725,11 +725,13 @@ class _NestedFit(_JointFit):
         work.record(attempt, ignored, inner=True)
         if failures:
             return None, None, failures
+        system = route.system(results, point)
+        if moved is None:
+            results, system = self.finite_shared("blocks", point, results, system, attempt)
         lane_costs = np.array(lane_costs, dtype=np.float64, copy=True)
         raised = np.flatnonzero(work.lane_rungs > before)
         if raised.size:
             lane_costs, _ = self.resolve(point, raised, before, lane_costs)
-        system = route.system(results, point)
         cost = self.cost_at(lane_costs, point)
         if moved is None:
             system = self.with_cost(system, cost)

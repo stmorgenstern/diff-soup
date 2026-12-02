@@ -128,6 +128,9 @@ class _Work:
         # The retry records and the rung switches since the last attempt record.
         self.attempt_retries: list = []
         self.attempt_switches: list = []
+        # The repeats of a request of every lane whose shared block was not finite, since
+        # the last attempt record: (attempt, repeat, non-finite columns, the engine's lines).
+        self.attempt_repeats: list = []
         # The nested mode's counts per member of the cut level, and the number of attempts
         # made with the polish switched off; None in the joint mode.
         self.inner_members: tuple | None = None
@@ -279,8 +282,9 @@ class _Work:
         records = {
             "retries": tuple(self.attempt_retries),
             "switches": tuple(self.attempt_switches),
+            "repeats": tuple(self.attempt_repeats),
         }
-        self.attempt_retries, self.attempt_switches = [], []
+        self.attempt_retries, self.attempt_switches, self.attempt_repeats = [], [], []
         return records
 
     def mapping(self) -> MappingProxyType:
@@ -331,12 +335,16 @@ def _record(
     *,
     retries: tuple = (),
     switches: tuple = (),
+    repeats: tuple = (),
 ):
     """The attempt just made, as the ``record.*`` entries of the state.
 
     ``retries`` are the engine's records of the lanes its requests solved
     again; ``switches`` the consistency re-solves, one row per lane: the lane,
-    its old and new rung, and its cost at the current point before and after.
+    its old and new rung, and its cost at the current point before and after;
+    ``repeats`` the requests of every lane made again because their shared block was not
+    finite, one row each: the attempt, the repeat's number, the block's non-finite columns,
+    and the engine's lines naming the replies that broke it.
     """
     return {
         "rho": np.asarray(rho, dtype=np.float64),
@@ -354,6 +362,7 @@ def _record(
             ],
             5,
         ),
+        "shared_repeats": _string_rows(repeats, 4),
         "retry_lanes": _strings(record["lane"] for record in retries),
         "retry_rungs": _padded_rows([record["rungs"] for record in retries], -1, np.int64),
         "retry_kinds": _padded_rows([record["kinds"] for record in retries], "", str),
