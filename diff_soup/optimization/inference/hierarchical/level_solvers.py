@@ -98,6 +98,7 @@ class TrustRegion(OptSolver):
         inner_fraction: A member's polish ends when its predicted decrease falls to this fraction of the accepted step's.
         inner_retreats: How many times a member whose solve fails at its polished point halves its polish step before its polish ends where its experiments solved.
         target_accepted_steps: Ends the fit as `ACCEPTED_STEPS` after this many accepted steps.
+        shared_repeats: How many times a `blocks` request of every lane whose shared block is not finite is made again before the attempt raises.
         x_scale: The parameter scaling, `HessianScale()` when `None`, `JacScale()` or a `ConstantScale`, with `JacScale` refused under `hessian="true"`.
         weights: One weight per member of the first level, or a `(level, weights)` pair, multiplying each member's share of the objective.
         weight_priors: If `True`, the weights also multiply each member's prior and regularization terms.
@@ -131,6 +132,7 @@ class TrustRegion(OptSolver):
     inner_fraction: float = eqx.field(static=True)
     inner_retreats: int = eqx.field(static=True)
     target_accepted_steps: Real | None = eqx.field(static=True)
+    shared_repeats: int = eqx.field(static=True)
     x_scale: XScale
     weights: Any
     weight_priors: bool = eqx.field(static=True)
@@ -164,6 +166,7 @@ class TrustRegion(OptSolver):
         inner_fraction: Any = 1e-2,
         inner_retreats: Any = 3,
         target_accepted_steps: Any = None,
+        shared_repeats: Any = 2,
         x_scale: Any = None,
         weights: Any = None,
         weight_priors: Any = True,
@@ -181,8 +184,8 @@ class TrustRegion(OptSolver):
                 the radii, ``eta``, ``stationarity_tol``,
                 ``max_consecutive_invalid_trials``, ``noise_trial_limit``,
                 ``noise_relaxed_ratio``, ``gradient_floor``, ``weight_priors``,
-                ``inner_start_iterations``, ``inner_fraction`` or
-                ``inner_retreats`` are out of range.
+                ``inner_start_iterations``, ``inner_fraction``,
+                ``inner_retreats`` or ``shared_repeats`` are out of range.
         """
         if hessian not in ("gauss-newton", "true"):
             raise ConfigurationError(
@@ -327,6 +330,15 @@ class TrustRegion(OptSolver):
         self.inner_fraction = fraction
         self.inner_retreats = int(inner_retreats)
         self.target_accepted_steps = target_accepted_steps
+        if (
+            isinstance(shared_repeats, (bool, np.bool_))
+            or not isinstance(shared_repeats, (int, np.integer))
+            or shared_repeats < 0
+        ):
+            raise ConfigurationError(
+                f"TrustRegion shared_repeats must be an integer of at least 0; got {shared_repeats!r}."
+            )
+        self.shared_repeats = int(shared_repeats)
         self.x_scale = x_scale
         self.weights = weights
         self.weight_priors = bool(weight_priors)
