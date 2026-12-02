@@ -351,6 +351,15 @@ def _no_step_report(
         values = np.linalg.eigvalsh(0.5 * (scaled + scaled.T))
         with np.errstate(all="ignore"):
             zero = np.linalg.solve(scaled, -scaled_gradient) if values[0] > 0.0 else None
+            # For J^T W J and J^T W r (and a prior's rows alike), |g_i| <= sqrt(H_ii) sqrt(2 cost).
+            ratio = np.abs(gradient) / np.sqrt(np.abs(np.diag(matrix)))
+        ratio = np.where(free & np.isfinite(ratio), ratio, 0.0)
+        top = int(np.argmax(ratio))
+        lines.append(
+            f"the largest |g_i| / sqrt(H_ii) is {ratio[top]:.3e} ({names[top]}, column {top}); for "
+            f"a Gauss-Newton matrix and its gradient it is at most sqrt(2 x cost) = "
+            f"{np.sqrt(2.0 * max(float(system.cost), 0.0)):.3e}"
+        )
         lines.append(
             f"the system is finite; the scaled matrix's eigenvalues run from {values[0]:.3e} to "
             f"{values[-1]:.3e}, the scaled gradient's norm is {np.linalg.norm(scaled_gradient):.3e} "
