@@ -522,6 +522,41 @@ class _JointFit:
         """The entries of the state that only the nested mode has (none here)."""
         return {}
 
+    def shared_block_lanes(self, system: elimination.LevelSystem, point: np.ndarray) -> str:
+        """Which lanes make the shared block's non-finite entries at ``point``, or ``""`` when it has none.
+
+        The shared block sums every lane's rows, so a member's flags cannot say which lane
+        broke it: each lane is asked alone in the matrix's mode, at the rung it holds, and
+        the shared columns its own system leaves non-finite are named. One request per
+        lane; a lane whose request fails is named with the failure.
+        """
+        root_bad = ~np.isfinite(np.asarray(system.root)).all(axis=1) | ~np.isfinite(
+            np.asarray(system.root_gradient)
+        )
+        if not root_bad.any() or len(self.route.ids) < 2:
+            return ""
+        route = self.route
+        names = np.full((int(np.asarray(system.point).shape[0]),), "?", dtype=object)
+        for name, columns in zip(route.view.param_group_names, route.view.param_group_cols):
+            names[np.asarray(list(columns), dtype=np.int64)] = str(name)
+        found = []
+        for lane in route.ids:
+            try:
+                results = route.evaluate(self.matrix, point, **self.work.request((lane,)))
+                own = route.system(results, point)
+            except Exception as error:  # noqa: BLE001  (a report: the lane's failure is named)
+                found.append(f"{lane} (its request failed: {type(error).__name__}: {error})")
+                continue
+            bad = ~np.isfinite(np.asarray(own.root)).all(axis=1) | ~np.isfinite(
+                np.asarray(own.root_gradient)
+            )
+            if bad.any():
+                groups = sorted({str(names[column]) for column in np.flatnonzero(bad)})
+                found.append(f"{lane} ({int(bad.sum())} shared columns: {', '.join(groups)})")
+        return "the lanes asked alone whose shared rows are not finite: " + (
+            "; ".join(found) if found else "none (only their sum is not finite)"
+        )
+
     def record(self, rho: float, lam: float, accepted: bool, trial: np.ndarray, failures: tuple):
         """The attempt just made (or the start), as the ``record.*`` entries of the state."""
         return _record(
@@ -1154,6 +1189,9 @@ class _JointFit:
                     route.view.param_group_cols,
                     rows=self.rows is not None or system.member_rows is not None,
                 )
+                lanes = self.shared_block_lanes(system, np.asarray(loop.point))
+                if lanes:
+                    report = f"{report}; {lanes}"
                 raise ValueError(
                     f"TrustRegion found no finite Gauss-Newton step at attempt {attempt}, radius "
                     f"{float(loop.radius):.4g}: {report}."
