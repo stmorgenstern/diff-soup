@@ -871,7 +871,9 @@ class _NestedFit(_JointFit):
         the others and for it, so that its lanes are evaluated again where it
         went back to and it keeps no Jacobian of the point it left; with no
         member that moved left, that request covers the members that went
-        back alone, at ``base``.
+        back alone, at ``base``. When only lanes outside the levels fail (the
+        request of every lane), no member can answer them: the polish goes
+        back to ``base`` with its system, unless a member went back earlier.
 
         Returns ``(point, lane_costs, system, partial)``: ``partial`` whether
         the system holds nodes of a request of some lanes only, ``None`` when
@@ -901,6 +903,11 @@ class _NestedFit(_JointFit):
             progress = bool(moved[unsolved].any())
             moved[unsolved] = False
             returned[unsolved] = True
+            if not returned.any():
+                # Only lanes outside the levels failed (logged by ``retreating_blocks``),
+                # and no member went back: the polish ends at ``base``, whose system holds
+                # those lanes' blocks at the same outer coordinates.
+                return np.array(base.point, copy=True), base.lane_costs, base.system, None
             if not progress or not moved.any():
                 start = np.array(base.point, copy=True)
                 lane_costs, system, again = self.request_blocks(
