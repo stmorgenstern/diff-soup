@@ -755,6 +755,7 @@ def prepare(
     compile_program: Callable,
     buckets: Iterable[Integral] | None = None,
     keeping: bool = False,
+    compile_programs: Callable | None = None,
 ) -> tuple:
     """Compile the program of every bucket (or of the buckets ``buckets``) in every mode of ``modes``.
 
@@ -780,6 +781,10 @@ def prepare(
         keeping: Whether the ``blocks`` program keeps the Jacobians although
             ``modes`` holds no ``frozen``: a process that prepares one mode at
             a time of a request that holds it.
+        compile_programs: ``compile_programs(lanes, pairs)`` returns the
+            compiled programs of ``pairs``, a list of ``(entry, key)``, in their
+            order, and may compile them at once; ``None`` compiles them one
+            after another with ``compile_program``.
 
     Returns:
         One [PreparedProgram][diff_soup.optimization.inference.engine._batched.PreparedProgram]
@@ -791,8 +796,19 @@ def prepare(
     """
     modes = _check_modes(lanes, modes)
     keeping = keeping or "frozen" in modes
-    prepared = []
     chosen = None if buckets is None else {int(index) for index in buckets}
+    # First what each bucket and mode needs: a program held, one in the registry, or one to
+    # compile; then every program to compile in one batch (``compile_programs`` may compile
+    # them at once); then the frozen programs, made of the value and keeping blocks programs.
+    plan, wanted = [], {}
+    found: dict = {}
+
+    def _hold(key) -> bool:
+        program = _PROGRAMS.get(key)
+        if program is not None:
+            found[key] = program
+        return program is not None
+
     for entry in lanes.buckets:
         bucket = entry.bucket
         if chosen is not None and int(bucket.index) not in chosen:
@@ -803,36 +819,56 @@ def prepare(
             slot = _slot(lanes, bucket.index, mode)
             held = lanes.programs.get(slot)
             if held is not None and held.key.mode == program_mode:
-                prepared.append(PreparedProgram(bucket.index, mode, held, True))
+                plan.append((entry, mode, slot, None, held))
                 continue
             key = ProgramKey(
                 bucket.full_identity, program_mode, _width(lanes, bucket, mode), lanes.plan.mesh
             )
-            program = _PROGRAMS.get(key)
-            reused = program is not None
-            if program is None and mode == "frozen":
-                # The frozen mode solves as the value mode does: it runs the value program of its
-                # width (compiled here unless held) and sums J^T r on its residual rows apart.
-                value_key = key._replace(mode="value")
-                value = _PROGRAMS.get(value_key)
-                reused = value is not None
-                if value is None:
-                    value = compile_program(lanes, entry, value_key)
-                    _PROGRAMS[value_key] = value
-                blocks = lanes.programs.get(_slot(lanes, bucket.index, "blocks"))
-                program = _frozen_on_value(key, value, blocks)
-                _PROGRAMS[key] = program
-            if program is None:
-                program = compile_program(lanes, entry, key)
-                _PROGRAMS[key] = program
-            elif program.lane_leaves != _lane_leaves(entry):
-                raise ValueError(
-                    f"bucket {bucket.index} has the identity {bucket.identity} of a compiled "
-                    "program, and its lane inputs have other shapes than that program's; lanes "
-                    "of one identity have to carry inputs of equal shapes."
-                )
-            lanes.programs[slot] = program
-            prepared.append(PreparedProgram(bucket.index, mode, program, reused))
+            plan.append((entry, mode, slot, key, None))
+            # The registry holds its programs weakly: the ones found are held here until the
+            # plan is assembled.
+            if _hold(key):
+                continue
+            # The frozen mode solves as the value mode does: it runs the value program of its
+            # width and sums J^T r on its residual rows apart.
+            needed = key._replace(mode="value") if mode == "frozen" else key
+            if not _hold(needed) and needed not in wanted:
+                wanted[needed] = entry
+    compiled = {}
+    if wanted:
+        pairs = [(entry, key) for key, entry in wanted.items()]
+        if compile_programs is None:
+            made = [compile_program(lanes, entry, key) for entry, key in pairs]
+        else:
+            made = compile_programs(lanes, pairs)
+        for (_, key), program in zip(pairs, made):
+            _PROGRAMS[key] = program
+            compiled[key] = program
+            found[key] = program
+    prepared = []
+    for entry, mode, slot, key, held in plan:
+        bucket = entry.bucket
+        if held is not None:
+            prepared.append(PreparedProgram(bucket.index, mode, held, True))
+            continue
+        program = found.get(key)
+        reused = key not in compiled
+        if program is None and mode == "frozen":
+            value_key = key._replace(mode="value")
+            # Its compile is the value program's: counted here only when no value mode was asked.
+            reused = value_key not in compiled or "value" in modes
+            blocks = lanes.programs.get(_slot(lanes, bucket.index, "blocks"))
+            program = _frozen_on_value(key, found[value_key], blocks)
+            _PROGRAMS[key] = program
+            found[key] = program
+        if program.lane_leaves != _lane_leaves(entry):
+            raise ValueError(
+                f"bucket {bucket.index} has the identity {bucket.identity} of a compiled "
+                "program, and its lane inputs have other shapes than that program's; lanes "
+                "of one identity have to carry inputs of equal shapes."
+            )
+        lanes.programs[slot] = program
+        prepared.append(PreparedProgram(bucket.index, mode, program, reused))
     return tuple(prepared)
 
 

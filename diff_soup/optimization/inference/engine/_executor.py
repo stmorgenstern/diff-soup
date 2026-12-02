@@ -498,51 +498,57 @@ class Cluster:
         ) -> _batched.CompiledProgram:
             return preparing.compile_program(lanes, entry, key, budget_share=share)
 
+        def compile_many(lanes: _batched.BatchedLanes, pairs: list) -> list:
+            return preparing.compile_programs(lanes, pairs, budget_share=share)
+
         writes = phase == "A"
+        modes = tuple(header["modes"])
         with preparing.cache_writes(writes):
             for entry in shard.lanes.buckets:
                 local = int(entry.bucket.index)
                 index = int(shard.origin[local])
                 if (int(assignment[index]) == self.rank) != writes:
                     continue
-                for mode in header["modes"]:
-                    try:
-                        prepared = _batched.prepare(
-                            shard.lanes,
-                            modes=(mode,),
-                            compile_program=compile_with_share,
-                            buckets=(local,),
-                            keeping="frozen" in header["modes"],
-                        )
-                    except preparing.ProgramOverBudget as refusal:
-                        refusals.append(
-                            {
-                                "rank": self.rank,
-                                "bucket": index,
-                                "identity": refusal.identity,
-                                "mode": refusal.mode,
-                                "chunk": refusal.chunk,
-                                "needs": refusal.needs,
-                                "budget": refusal.budget,
-                                "fits": refusal.fits,
-                            }
-                        )
+                # Every mode of the bucket in one call, so that its programs may compile at once
+                # (DIFF_SOUP_COMPILE_THREADS).
+                try:
+                    prepared = _batched.prepare(
+                        shard.lanes,
+                        modes=modes,
+                        compile_program=compile_with_share,
+                        buckets=(local,),
+                        keeping="frozen" in modes,
+                        compile_programs=compile_many,
+                    )
+                except preparing.ProgramOverBudget as refusal:
+                    refusals.append(
+                        {
+                            "rank": self.rank,
+                            "bucket": index,
+                            "identity": refusal.identity,
+                            "mode": refusal.mode,
+                            "chunk": refusal.chunk,
+                            "needs": refusal.needs,
+                            "budget": refusal.budget,
+                            "fits": refusal.fits,
+                        }
+                    )
+                    continue
+                for item in prepared:
+                    if item.mode not in modes:
+                        # The blocks program the frozen mode brings, recorded under blocks.
                         continue
-                    for item in prepared:
-                        if item.mode != mode:
-                            # The blocks program the frozen mode brings, recorded under blocks.
-                            continue
-                        record = item.program.record
-                        if item.reused:
-                            record = dataclasses.replace(
-                                record,
-                                trace_seconds=None,
-                                lowering_seconds=None,
-                                compile_seconds=None,
-                                host_bytes=None,
-                                cache=preparing.REUSED,
-                            )
-                        records.append(dataclasses.replace(record, bucket=index, rank=self.rank))
+                    record = item.program.record
+                    if item.reused:
+                        record = dataclasses.replace(
+                            record,
+                            trace_seconds=None,
+                            lowering_seconds=None,
+                            compile_seconds=None,
+                            host_bytes=None,
+                            cache=preparing.REUSED,
+                        )
+                    records.append(dataclasses.replace(record, bucket=index, rank=self.rank))
         return tuple(records), tuple(refusals)
 
     def release(self) -> None:
