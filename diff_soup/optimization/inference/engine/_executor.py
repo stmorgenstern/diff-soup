@@ -63,6 +63,7 @@ import atexit
 import dataclasses
 import gc
 import hashlib
+import os
 import sys
 import time
 import types
@@ -172,6 +173,31 @@ def lane_repeats() -> int:
     if most < 0:
         raise ValueError(f"{LANE_REPEATS_ENV} must be a whole number of at least 0; got {text!r}.")
     return most
+
+
+_SAVED = [0]
+
+
+def _save_replies(stage: str, mode: str, replies) -> None:
+    """With DIFF_SOUP_REPLY_SAVE=<folder>, save each process's level sums of a reduced request.
+
+    One file per request and stage: ``asked`` holds the replies as first received, ``kept`` those
+    passed on after the repeat by lane. Each file holds, per process, its lane names and its flat
+    level sums. A diagnostic; nothing is saved when the variable is unset.
+    """
+    folder = os.environ.get("DIFF_SOUP_REPLY_SAVE")
+    if not folder:
+        return
+    os.makedirs(folder, exist_ok=True)
+    if stage == "asked":
+        _SAVED[0] += 1
+    data = {}
+    for rank, (reply, arrays) in enumerate(replies):
+        if not reply.get("lane_ids") or "levels" not in reply or not arrays:
+            continue
+        data[f"lanes_{rank}"] = np.array([str(lane) for lane in reply["lane_ids"]])
+        data[f"flat_{rank}"] = np.asarray(arrays[0], dtype=np.float64)
+    np.savez(os.path.join(folder, f"{_SAVED[0]:04d}-{mode}-{stage}.npz"), **data)
 
 
 def _reply_nonfinite(reply: Mapping, arrays: tuple) -> bool:
@@ -876,6 +902,7 @@ class Coordinator(Cluster):
                 group_links,
             )
             if mode in _REDUCED:
+                _save_replies("asked", mode, replies)
                 replies = self._repeat_by_lane(
                     replies,
                     fit,
@@ -893,6 +920,8 @@ class Coordinator(Cluster):
                     _batched.lane_members(lanes),
                     group_links,
                 )
+            if mode in _REDUCED:
+                _save_replies("kept", mode, replies)
             parts.append((int(rows.shape[0]), replies))
         return _results(mode, chosen, members, bucket_of, parts, present, tables)
 
