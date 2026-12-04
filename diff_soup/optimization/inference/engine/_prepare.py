@@ -30,6 +30,7 @@ import dataclasses
 import hashlib
 import os
 import sys
+import threading
 import time
 import types
 from collections.abc import Callable, Iterator, Mapping
@@ -377,8 +378,12 @@ class _CacheRequests:
     def __init__(self) -> None:
         self.requests = 0
         self.hits = 0
+        # Programs compiled at once in several threads each count the events of their own thread.
+        self.thread = threading.get_ident()
 
     def __call__(self, event: str, **kwargs: Any) -> None:
+        if threading.get_ident() != self.thread:
+            return
         if event == _REQUESTS:
             self.requests += 1
         elif event == _HITS:
@@ -595,22 +600,89 @@ def compile_program(
             memory needed, the budget and the largest power-of-two width that
             fits.
     """
+    return _finish(lanes, _lower(lanes, entry, key), budget_share)
+
+
+def compile_programs(
+    lanes: BatchedLanes, pairs: list, *, budget_share: float | None = None, threads: int | None = None
+) -> list:
+    """[compile_program][diff_soup.optimization.inference.engine._prepare.compile_program] of every ``(entry, key)`` of ``pairs``, up to ``threads`` compiles at once.
+
+    Every program is traced and lowered in turn in the calling thread; the
+    lowered programs are then compiled by XLA in ``threads`` threads (XLA's
+    compile releases the interpreter), so that the compile of a study's
+    programs takes about as long as its longest one where the host has the
+    cores and the memory for them. ``threads`` ``None`` reads
+    ``DIFF_SOUP_COMPILE_THREADS`` from the environment, default 1: one after
+    another, as ``compile_program`` does. Each record measures its own
+    program, its compile seconds those of its own thread.
+
+    Returns:
+        The compiled programs, in the order of ``pairs``.
+
+    Raises:
+        ValueError: As ``compile_program``, for the first program in
+            ``pairs`` that fails, after every compile has ended.
+    """
+    if threads is None:
+        threads = int(os.environ.get("DIFF_SOUP_COMPILE_THREADS", "1") or 1)
+    threads = max(1, min(int(threads), len(pairs)))
+    if threads == 1:
+        return [compile_program(lanes, entry, key, budget_share=budget_share) for entry, key in pairs]
+    from concurrent.futures import ThreadPoolExecutor
+
+    lowered = [_lower(lanes, entry, key) for entry, key in pairs]
+    with ThreadPoolExecutor(max_workers=threads, thread_name_prefix="diff-soup-compile") as pool:
+        futures = [pool.submit(_finish, lanes, low, budget_share) for low in lowered]
+        errors = [future.exception() for future in futures]
+    for error in errors:
+        if error is not None:
+            raise error
+    return [future.result() for future in futures]
+
+
+@dataclasses.dataclass
+class _Lowered:
+    """A program traced and lowered, waiting for its compile, with what its record needs."""
+
+    entry: BucketLanes
+    key: ProgramKey
+    kernel: Callable
+    lowered: Any
+    fingerprint: str
+    resident: int | None
+    start: float
+    trace_seconds: float
+    lowering_seconds: float
+    stage: Callable
+
+
+def _lower(lanes: BatchedLanes, entry: BucketLanes, key: ProgramKey) -> _Lowered:
+    """Trace and lower the program of ``key`` with the bucket's first call, measured."""
     resident = _resident_bytes()
     stage = _stage_logger(entry, key)
+    start = time.perf_counter()
+    stage("first call")
+    points, inputs = _first_call(lanes, entry, key.chunk)
+    kernel = placed_kernel(entry.program, key.mode, lanes.plan.mesh)
+    stage("trace")
+    traced = kernel.trace(points, inputs, *_kept_jacobians(lanes, entry, key))
+    traced_at = time.perf_counter()
+    stage("lower")
+    lowered = traced.lower()
+    fingerprint = hashlib.sha256(lowered.as_text().encode("utf-8")).hexdigest()
+    lowered_at = time.perf_counter()
+    return _Lowered(entry, key, kernel, lowered, fingerprint, resident, start, traced_at - start,
+                    lowered_at - traced_at, stage)
+
+
+def _finish(lanes: BatchedLanes, low: _Lowered, budget_share: float | None) -> CompiledProgram:
+    """Compile a lowered program, check it against the memory budget and record it."""
+    entry, key, stage = low.entry, low.key, low.stage
     with _cache_requests() as cache:
         start = time.perf_counter()
-        stage("first call")
-        points, inputs = _first_call(lanes, entry, key.chunk)
-        kernel = placed_kernel(entry.program, key.mode, lanes.plan.mesh)
-        stage("trace")
-        traced = kernel.trace(points, inputs, *_kept_jacobians(lanes, entry, key))
-        traced_at = time.perf_counter()
-        stage("lower")
-        lowered = traced.lower()
-        fingerprint = hashlib.sha256(lowered.as_text().encode("utf-8")).hexdigest()
-        lowered_at = time.perf_counter()
         stage("compile")
-        compiled = lowered.compile()
+        compiled = low.lowered.compile()
         needs = _device_bytes(compiled)
         compiled_at = time.perf_counter()
         stage(f"compiled ({cache.word}; device bytes {needs})")
@@ -623,19 +695,19 @@ def compile_program(
         identity=str(entry.bucket.identity),
         mode=public_mode(str(key.mode)),
         chunk=int(key.chunk),
-        trace_seconds=traced_at - start,
-        lowering_seconds=lowered_at - traced_at,
-        compile_seconds=compiled_at - lowered_at,
-        host_bytes=HostBytes(before=resident, after=_resident_bytes(), peak=_peak_bytes()),
+        trace_seconds=low.trace_seconds,
+        lowering_seconds=low.lowering_seconds,
+        compile_seconds=compiled_at - start,
+        host_bytes=HostBytes(before=low.resident, after=_resident_bytes(), peak=_peak_bytes()),
         device_bytes=needs,
         cache=cache.word,
-        fingerprint=fingerprint,
+        fingerprint=low.fingerprint,
         summed_rows=_summed_rows(entry.program),
     )
     return CompiledProgram(
         key=key,
         program=entry.program,
-        kernel=kernel,
+        kernel=low.kernel,
         compiled=compiled,
         lanes_tree=entry.tree,
         lane_leaves=_lane_leaves(entry),
@@ -694,7 +766,9 @@ def prepare(lanes: BatchedLanes, *, modes: Any = None, setup: Mapping) -> Prepar
     """
     modes = default_modes(lanes) if modes is None else modes
     start = time.perf_counter()
-    prepared = _prepare_programs(lanes, modes=modes, compile_program=compile_program)
+    prepared = _prepare_programs(
+        lanes, modes=modes, compile_program=compile_program, compile_programs=compile_programs
+    )
     seconds = time.perf_counter() - start
     records, stages = [], dict(setup)
     for entry in prepared:
@@ -730,6 +804,7 @@ __all__ = [
     "PrepareReport",
     "ProgramRecord",
     "compile_program",
+    "compile_programs",
     "default_modes",
     "memory_budget",
     "placed_kernel",

@@ -343,6 +343,10 @@ class LaneResult(eqx.Module):
         output_tangents: The derivative of ``outputs`` in narrow coordinates,
             of shape (outputs, narrow width), zero for a failed lane
             (``blocks``, and ``gradient`` in forward mode). ``None`` otherwise.
+        residuals: The lane's whitened residual rows (``value``). They stay on
+            the device: the batched backend makes a ``frozen`` result of them
+            ([frozen_from_value][diff_soup.optimization.inference.engine._kernel.frozen_from_value])
+            and never returns them.
     """
 
     status: LaneStatus
@@ -357,6 +361,7 @@ class LaneResult(eqx.Module):
     jacobian: Optional[Array] = None
     outputs: Optional[Array] = None
     output_tangents: Optional[Array] = None
+    residuals: Optional[Array] = None
 
 
 def public_mode(mode: str) -> str:
@@ -755,7 +760,7 @@ def _zero_where_failed(status: LaneStatus, value: Array) -> Array:
 
 
 def lane_value(program: LaneProgram, point: Array, lane: LaneInputs) -> LaneResult:
-    """The cost of one lane."""
+    """The cost of one lane, and its whitened residual rows for the ``frozen`` mode."""
     rows, outputs, (count, status, work, _predictions, ends) = _solve_lane(program, point, lane)
     return LaneResult(
         status=status,
@@ -767,6 +772,7 @@ def lane_value(program: LaneProgram, point: Array, lane: LaneInputs) -> LaneResu
         work=work,
         ends=ends,
         outputs=outputs,
+        residuals=rows,
     )
 
 
@@ -946,6 +952,38 @@ def lane_frozen(
     )
 
 
+def frozen_from_value(result: LaneResult, jacobian: Array) -> LaneResult:
+    """The ``frozen`` result of a batch of lanes from their ``value`` result and their kept Jacobians.
+
+    ``lane_frozen`` solves each lane without derivatives, exactly as
+    ``lane_value`` does, and adds ``J^T r`` on the given ``J``; this is that
+    sum on the residual rows a ``value`` program returned, so that one
+    compiled solve serves both modes. ``result`` and ``jacobian`` lead with
+    the lane axis; ``jacobian`` has the shape (lanes, rows, narrow width).
+    """
+    if result.residuals is None:
+        raise ValueError("a frozen result is made from a value result that carries its residual rows.")
+    jacobian = jnp.asarray(jacobian)
+    gradient = jax.vmap(lambda status, j, r: _zero_where_failed(status, j.T @ r))(
+        result.status, jacobian, result.residuals
+    )
+    sensitivity = None
+    if result.ends is not None:
+        sensitivity = jnp.zeros(result.ends.shape + jacobian.shape[-1:], dtype=jacobian.dtype)
+    return LaneResult(
+        status=result.status,
+        cost=result.cost,
+        rows=result.rows,
+        normal=None,
+        gradient=gradient,
+        observables=None,
+        work=result.work,
+        ends=result.ends,
+        end_sensitivity=sensitivity,
+        outputs=result.outputs,
+    )
+
+
 _LANE_FUNCTIONS = {
     "value": lane_value,
     "blocks": lane_blocks,
@@ -1007,6 +1045,7 @@ __all__ = [
     "batched_kernel",
     "lane_blocks",
     "lane_frozen",
+    "frozen_from_value",
     "lane_gradient",
     "lane_hessian",
     "lane_keeping_blocks",

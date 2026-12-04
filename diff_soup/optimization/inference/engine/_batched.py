@@ -91,6 +91,7 @@ from diff_soup.optimization.inference.engine._kernel import (
     MODES,
     LaneProgram,
     LaneResult,
+    frozen_from_value,
 )
 from diff_soup.optimization.inference.engine._layout import lane_layout, lane_problems
 from diff_soup.optimization.inference.engine._levels import LevelTables
@@ -150,7 +151,9 @@ class CompiledProgram:
         kernel: The kernel of one call of
             [batched_kernel][diff_soup.optimization.inference.engine._kernel.batched_kernel].
         compiled: The compiled executable; called as
-            ``compiled(points, lanes)``.
+            ``compiled(points, lanes)``. A ``frozen`` program's is the value
+            program's executable followed by a compiled ``J^T r``
+            (``_FrozenCall``).
         lanes_tree: The tree structure of the lane inputs it was traced with.
         lane_leaves: Per leaf of the lane inputs, its shape without the lane
             axis and its dtype.
@@ -161,7 +164,7 @@ class CompiledProgram:
     key: ProgramKey
     program: LaneProgram
     kernel: Callable[..., LaneResult]
-    compiled: Compiled
+    compiled: Compiled | Callable[..., LaneResult]
     lanes_tree: PyTreeDef
     lane_leaves: tuple
     record: Any
@@ -752,6 +755,7 @@ def prepare(
     compile_program: Callable,
     buckets: Iterable[Integral] | None = None,
     keeping: bool = False,
+    compile_programs: Callable | None = None,
 ) -> tuple:
     """Compile the program of every bucket (or of the buckets ``buckets``) in every mode of ``modes``.
 
@@ -777,6 +781,10 @@ def prepare(
         keeping: Whether the ``blocks`` program keeps the Jacobians although
             ``modes`` holds no ``frozen``: a process that prepares one mode at
             a time of a request that holds it.
+        compile_programs: ``compile_programs(lanes, pairs)`` returns the
+            compiled programs of ``pairs``, a list of ``(entry, key)``, in their
+            order, and may compile them at once; ``None`` compiles them one
+            after another with ``compile_program``.
 
     Returns:
         One [PreparedProgram][diff_soup.optimization.inference.engine._batched.PreparedProgram]
@@ -788,8 +796,19 @@ def prepare(
     """
     modes = _check_modes(lanes, modes)
     keeping = keeping or "frozen" in modes
-    prepared = []
     chosen = None if buckets is None else {int(index) for index in buckets}
+    # First what each bucket and mode needs: a program held, one in the registry, or one to
+    # compile; then every program to compile in one batch (``compile_programs`` may compile
+    # them at once); then the frozen programs, made of the value and keeping blocks programs.
+    plan, wanted = [], {}
+    found: dict = {}
+
+    def _hold(key) -> bool:
+        program = _PROGRAMS.get(key)
+        if program is not None:
+            found[key] = program
+        return program is not None
+
     for entry in lanes.buckets:
         bucket = entry.bucket
         if chosen is not None and int(bucket.index) not in chosen:
@@ -800,25 +819,111 @@ def prepare(
             slot = _slot(lanes, bucket.index, mode)
             held = lanes.programs.get(slot)
             if held is not None and held.key.mode == program_mode:
-                prepared.append(PreparedProgram(bucket.index, mode, held, True))
+                plan.append((entry, mode, slot, None, held))
                 continue
             key = ProgramKey(
                 bucket.full_identity, program_mode, _width(lanes, bucket, mode), lanes.plan.mesh
             )
-            program = _PROGRAMS.get(key)
-            reused = program is not None
-            if program is None:
-                program = compile_program(lanes, entry, key)
-                _PROGRAMS[key] = program
-            elif program.lane_leaves != _lane_leaves(entry):
-                raise ValueError(
-                    f"bucket {bucket.index} has the identity {bucket.identity} of a compiled "
-                    "program, and its lane inputs have other shapes than that program's; lanes "
-                    "of one identity have to carry inputs of equal shapes."
-                )
-            lanes.programs[slot] = program
-            prepared.append(PreparedProgram(bucket.index, mode, program, reused))
+            plan.append((entry, mode, slot, key, None))
+            # The registry holds its programs weakly: the ones found are held here until the
+            # plan is assembled.
+            if _hold(key):
+                continue
+            # The frozen mode solves as the value mode does: it runs the value program of its
+            # width and sums J^T r on its residual rows apart.
+            needed = key._replace(mode="value") if mode == "frozen" else key
+            if not _hold(needed) and needed not in wanted:
+                wanted[needed] = entry
+    compiled = {}
+    if wanted:
+        pairs = [(entry, key) for key, entry in wanted.items()]
+        if compile_programs is None:
+            made = [compile_program(lanes, entry, key) for entry, key in pairs]
+        else:
+            made = compile_programs(lanes, pairs)
+        for (_, key), program in zip(pairs, made):
+            _PROGRAMS[key] = program
+            compiled[key] = program
+            found[key] = program
+    prepared = []
+    for entry, mode, slot, key, held in plan:
+        bucket = entry.bucket
+        if held is not None:
+            prepared.append(PreparedProgram(bucket.index, mode, held, True))
+            continue
+        program = found.get(key)
+        reused = key not in compiled
+        if program is None and mode == "frozen":
+            value_key = key._replace(mode="value")
+            # Its compile is the value program's: counted here only when no value mode was asked.
+            reused = value_key not in compiled or "value" in modes
+            blocks = lanes.programs.get(_slot(lanes, bucket.index, "blocks"))
+            program = _frozen_on_value(key, found[value_key], blocks)
+            _PROGRAMS[key] = program
+            found[key] = program
+        if program.lane_leaves != _lane_leaves(entry):
+            raise ValueError(
+                f"bucket {bucket.index} has the identity {bucket.identity} of a compiled "
+                "program, and its lane inputs have other shapes than that program's; lanes "
+                "of one identity have to carry inputs of equal shapes."
+            )
+        lanes.programs[slot] = program
+        prepared.append(PreparedProgram(bucket.index, mode, program, reused))
     return tuple(prepared)
+
+
+class _FrozenCall:
+    """A ``frozen`` program's call: the value program's call, then ``J^T r`` on its residual rows.
+
+    Called as a compiled frozen kernel is, ``call(points, lanes, jacobians)``.
+    The value program keeps the residual rows on the device, and the sum is a
+    program of its own, compiled ahead of the first call from the shapes the
+    two programs return.
+    """
+
+    def __init__(self, value: Compiled, combine: Compiled):
+        self.value = value
+        self.combine = combine
+        self.out_info = combine.out_info
+
+    def __call__(self, points: jax.Array, lanes: Any, jacobians: jax.Array) -> LaneResult:
+        return self.combine(self.value(points, lanes), jacobians)
+
+
+def _frozen_on_value(
+    key: ProgramKey, value: CompiledProgram, blocks: CompiledProgram | None
+) -> CompiledProgram:
+    """The ``frozen`` program of ``key`` made of the compiled ``value`` program and a compiled ``J^T r``.
+
+    The Jacobians' shape is the one the bucket's keeping ``blocks`` program
+    returns (``prepare`` brings it before the ``frozen`` mode).
+    """
+    if blocks is None or blocks.key.mode != KEEPING_BLOCKS:
+        raise RuntimeError(
+            "the frozen program is made after the blocks program that keeps the Jacobians, "
+            "and the bucket holds none."
+        )
+    shapes = value.compiled.out_info
+    jacobian = blocks.compiled.out_info.jacobian
+    sharding = getattr(jacobian, "sharding", None)
+    combine = (
+        jax.jit(frozen_from_value)
+        .lower(
+            shapes,
+            jax.ShapeDtypeStruct(jacobian.shape, jacobian.dtype, sharding=sharding),
+        )
+        .compile()
+    )
+    record = dataclasses.replace(value.record, mode="frozen")
+    return CompiledProgram(
+        key=key,
+        program=value.program,
+        kernel=value.kernel,
+        compiled=_FrozenCall(value.compiled, combine),
+        lanes_tree=value.lanes_tree,
+        lane_leaves=value.lane_leaves,
+        record=record,
+    )
 
 
 def _resolve(lanes: BatchedLanes, lane_ids: Any) -> tuple:
@@ -1091,6 +1196,9 @@ def _run_bucket(
                     )
                 )
                 output = dataclasses.replace(output, jacobian=None)
+            if output.residuals is not None:
+                # The residual rows serve the frozen mode on the device; they are not returned.
+                output = dataclasses.replace(output, residuals=None)
             pending.append((call[:own], output))
         fetched = jax.device_get([output for _, output in pending])
     except (jax.errors.JaxRuntimeError, ValueError) as error:
