@@ -111,6 +111,40 @@ def take_nonfinite_replies() -> tuple[str, ...]:
 
 
 _REDUCED = ("blocks", "hessian", "gradient", "frozen")
+
+LANE_REPEATS_ENV = "DIFF_SOUP_LANE_REPEATS"
+"""The environment variable that turns on the repeat by lane (read by process 0 at each request).
+
+Its value is the most repeats of the lanes whose replies to a request with level sums
+(``blocks``, ``hessian``, ``gradient``, ``frozen``) hold non-finite entries; unset or 0 leaves
+such replies as they came."""
+
+
+def lane_repeats() -> int:
+    """The most repeats by lane, from ``DIFF_SOUP_LANE_REPEATS`` (0 when unset or empty).
+
+    Raises:
+        ValueError: If the variable is not a whole number of at least 0.
+    """
+    import os
+
+    text = os.environ.get(LANE_REPEATS_ENV, "").strip()
+    if not text:
+        return 0
+    try:
+        most = int(text)
+    except ValueError:
+        raise ValueError(f"{LANE_REPEATS_ENV} must be a whole number of at least 0; got {text!r}.")
+    if most < 0:
+        raise ValueError(f"{LANE_REPEATS_ENV} must be a whole number of at least 0; got {text!r}.")
+    return most
+
+
+def _reply_nonfinite(reply: Mapping, arrays: tuple) -> bool:
+    """Whether a process's reply holds level sums with a non-finite entry."""
+    if not reply.get("lane_ids") or "levels" not in reply or not arrays:
+        return False
+    return not bool(np.isfinite(np.asarray(arrays[0])).all())
 _WORK = ("accepts", "rejects", "trial_steps", "newton_iters", "jac_refreshes", "factorizations",
          "first_step")  # fmt: skip
 
@@ -773,20 +807,7 @@ class Coordinator(Cluster):
         parts = []
         for first in range(0, shape[0], group):
             rows = np.arange(first, min(first + group, shape[0]))
-            replies = self._evaluate_rows(
-                fit,
-                mode,
-                points[rows],
-                chosen,
-                request,
-                cut,
-                retry,
-                longest,
-                None if rungs is None else rungs[rows],
-                None if bases is None else bases[rows],
-                None if present is None else present[rows],
-                members[rows],
-                _batched.lane_members(lanes),
+            group_links = (
                 None
                 if links is None
                 else {
@@ -798,10 +819,145 @@ class Coordinator(Cluster):
                         for values, slopes in given
                     )
                     for lane, given in links.items()
-                },
+                }
             )
+            group_rungs = None if rungs is None else rungs[rows]
+            group_bases = None if bases is None else bases[rows]
+            group_present = None if present is None else present[rows]
+            replies = self._evaluate_rows(
+                fit,
+                mode,
+                points[rows],
+                chosen,
+                request,
+                cut,
+                retry,
+                longest,
+                group_rungs,
+                group_bases,
+                group_present,
+                members[rows],
+                _batched.lane_members(lanes),
+                group_links,
+            )
+            if mode in _REDUCED:
+                replies = self._repeat_by_lane(
+                    replies,
+                    fit,
+                    mode,
+                    points[rows],
+                    chosen,
+                    request,
+                    cut,
+                    retry,
+                    longest,
+                    group_rungs,
+                    group_bases,
+                    group_present,
+                    members[rows],
+                    _batched.lane_members(lanes),
+                    group_links,
+                )
             parts.append((int(rows.shape[0]), replies))
         return _results(mode, chosen, members, bucket_of, parts, present, tables)
+
+    def _repeat_by_lane(
+        self,
+        replies: list,
+        fit: int | None,
+        mode: str,
+        points: np.ndarray,
+        chosen: tuple,
+        request: Request,
+        cut: tuple[int, int | None] | None,
+        retry: tuple,
+        longest: float,
+        rungs: np.ndarray | None,
+        bases: np.ndarray | None,
+        present: np.ndarray | None,
+        keys: np.ndarray,
+        lane_members: dict | None,
+        links: Mapping | None,
+    ) -> list:
+        """``replies`` with each reply whose level sums are not finite asked again (``DIFF_SOUP_LANE_REPEATS``).
+
+        A reply is one process's answer for its lanes of the request. The replies that are
+        finite are kept. The lanes of the replies that are not are asked again at the same
+        points, rungs and first steps, at most ``lane_repeats()`` times: in the first repeat
+        together, from the second on one process's lanes at a time, so that no other process
+        computes meanwhile. A reply that comes back finite replaces the broken one. One line on
+        standard error per repeat names the lanes asked again and those that came back finite;
+        after the last repeat a line names the lanes still broken, whose replies are then kept as
+        they came (the request's sums are not finite, as without the repeat). A failed lane in a
+        repeat is kept as the repeat gives it. With no broken reply, or with the repeat off,
+        ``replies`` is returned as it is.
+        """
+        most = lane_repeats()
+        broken = [rank for rank, (reply, arrays) in enumerate(replies)
+                  if _reply_nonfinite(reply, arrays)]
+        if not most or not broken:
+            return replies
+        replies = list(replies)
+        column = {lane: index for index, lane in enumerate(chosen)}
+
+        def ask(ranks: list) -> list:
+            # The lanes of these processes' broken replies, in canonical order, alone.
+            asked = {lane for rank in ranks for lane in replies[rank][0]["lane_ids"]}
+            subset = tuple(lane for lane in chosen if lane in asked)
+            columns = np.asarray([column[lane] for lane in subset], dtype=np.int64)
+            again = self._evaluate_rows(
+                fit,
+                mode,
+                points,
+                subset,
+                request,
+                cut,
+                retry,
+                longest,
+                None if rungs is None else rungs[:, columns],
+                None if bases is None else bases[:, columns],
+                None if present is None else present[:, columns],
+                keys,
+                lane_members,
+                None if links is None else {lane: links[lane] for lane in subset if lane in links},
+            )
+            return again
+
+        def lanes_of(ranks: list) -> list:
+            return [str(lane) for rank in ranks for lane in replies[rank][0]["lane_ids"]]
+
+        for repeat in range(1, most + 1):
+            groups = [broken] if repeat == 1 else [[rank] for rank in broken]
+            mended = []
+            for ranks in groups:
+                again = ask(ranks)
+                for rank in ranks:
+                    reply, arrays = again[rank]
+                    if set(reply.get("lane_ids", ())) != set(replies[rank][0]["lane_ids"]):
+                        continue
+                    if not _reply_nonfinite(reply, arrays):
+                        replies[rank] = (reply, arrays)
+                        mended.append(rank)
+            still = [rank for rank in broken if rank not in mended]
+            print(
+                f"diff-soup: a {mode} request's replies of lanes {lanes_of(broken)} held non-finite "
+                f"level sums; lane repeat {repeat} of {most} asked them again "
+                f"{'together' if repeat == 1 else 'one process at a time'}: finite now "
+                f"{lanes_of(mended)}, still not finite {lanes_of(still)}",
+                file=sys.stderr,
+                flush=True,
+            )
+            broken = still
+            if not broken:
+                break
+        if broken:
+            print(
+                f"diff-soup: after {most} lane repeats the {mode} replies of lanes "
+                f"{lanes_of(broken)} still hold non-finite level sums",
+                file=sys.stderr,
+                flush=True,
+            )
+        return replies
 
     def _evaluate_rows(
         self,
