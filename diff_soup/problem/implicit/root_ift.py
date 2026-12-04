@@ -554,8 +554,58 @@ def _implicit_step_root_jvp(
         rhs_dot,
         false_is_free=True,
     )
+    if _root_trace_on():
+        _root_trace(t, ok, (dq, dtheta, dcontrol), rhs_dot, dy)
     return out, (
         poison(dy, jnp.asarray(ok)),
         _zero_cotangent(ok),
         _zero_cotangent(aux),
     )
+
+
+def _root_trace_on() -> bool:
+    """Whether to trace the step roots' tangents (read when the program is traced).
+
+    ``DIFF_SOUP_ROOT_TRACE=1`` turns it on; ``DIFF_SOUP_ROOT_TRACE_SKIP_RANK`` names an MPI rank
+    (``OMPI_COMM_WORLD_RANK``) whose programs stay untraced, so that their compiled programs keep
+    their cache keys. A diagnostic of tangents that come back non-finite."""
+    import os
+
+    if os.environ.get("DIFF_SOUP_ROOT_TRACE", "") in ("", "0"):
+        return False
+    skip = os.environ.get("DIFF_SOUP_ROOT_TRACE_SKIP_RANK", "")
+    return not (skip and os.environ.get("OMPI_COMM_WORLD_RANK", "") == skip)
+
+
+def _root_trace(t, ok, inputs, rhs_dot, dy):
+    """Print, from the device, every step root whose corrector failed (``ok`` false) and every root
+    whose tangent is not finite while its input tangents are: the step time, ``ok``, whether the
+    tangent right-hand side is finite, and the count of non-finite tangent entries."""
+
+    def finite_all(tree):
+        leaves = [jnp.all(jnp.isfinite(x)) for x in jax.tree.leaves(tree)
+                  if hasattr(x, "dtype") and jnp.issubdtype(x.dtype, jnp.inexact)]
+        return jnp.all(jnp.stack(leaves)) if leaves else jnp.asarray(True)
+
+    inputs_finite = finite_all(inputs)
+    rhs_finite = finite_all(rhs_dot)
+    bad = jnp.sum(~jnp.isfinite(dy))
+    ok = jnp.all(jnp.asarray(ok))
+
+    def emit(t, ok, inputs_finite, rhs_finite, bad, size):
+        # Called at every step root (a condition on a lane-batched value would run both branches);
+        # it prints only the roots that matter (every root with DIFF_SOUP_ROOT_TRACE=all).
+        import os
+
+        import numpy as np
+
+        ok, inputs_finite, bad = bool(np.all(ok)), bool(np.all(inputs_finite)), int(np.sum(bad))
+        if ok and not (inputs_finite and bad > 0) and os.environ.get("DIFF_SOUP_ROOT_TRACE") != "all":
+            return
+        print(f"diff-soup root trace: t {float(np.max(t))!r} ok {ok} input tangents finite "
+              f"{inputs_finite} rhs finite {bool(np.all(rhs_finite))} non-finite tangent entries "
+              f"{bad} of {int(np.max(size))}", file=__import__("sys").stderr, flush=True)
+
+    jax.debug.callback(emit, jnp.max(jnp.asarray(t)), ok, inputs_finite, rhs_finite, bad,
+                       jnp.asarray(dy.size))
+
