@@ -103,6 +103,40 @@ request takes them with ``take_nonfinite_replies``.
 """
 
 
+_TRACE_HELD: dict = {"stats": None, "count": 0}
+
+
+def _trace_reply(mode: str, results, leaves) -> None:
+    """With ``DIFF_SOUP_REPLY_TRACE=1``: one line per reduced reply of this process on stderr.
+
+    The line gives the request's count in this process, its lanes, whether every leaf of the
+    level sums is finite, the lanes' work counters and the change since the previous reply of
+    the cuDSS contract handlers' counters (``contract_stats``, which settles every pending
+    verdict first). A diagnostic of replies whose derivatives come back non-finite."""
+    import os
+
+    if os.environ.get("DIFF_SOUP_REPLY_TRACE", "") in ("", "0"):
+        return
+    _TRACE_HELD["count"] += 1
+    try:
+        from diff_soup.linear._cudss._contract import contract_stats
+
+        now = {k: v for k, v in contract_stats().items() if isinstance(v, (int, float))}
+    except Exception as error:  # the diagnostic never stops a reply
+        now = {"stats_error": repr(error)}
+    before = _TRACE_HELD["stats"] or {}
+    delta = {k: v - before.get(k, 0) for k, v in now.items()
+             if isinstance(v, (int, float)) and v != before.get(k, 0)}
+    _TRACE_HELD["stats"] = now
+    broken = [(i, int((~np.isfinite(leaf)).sum())) for i, leaf in enumerate(leaves)
+              if np.issubdtype(leaf.dtype, np.inexact) and not np.isfinite(leaf).all()]
+    work = {name: np.asarray(getattr(results.work, name)).tolist() for name in _WORK}
+    print(f"diff-soup reply trace: request {_TRACE_HELD['count']} mode {mode} lanes "
+          f"{list(results.lane_ids)} {'NOT FINITE ' + str(broken) if broken else 'finite'}; "
+          f"cost {np.asarray(results.cost).tolist()}; work {work}; contract counters changed {delta}",
+          file=sys.stderr, flush=True)
+
+
 def take_nonfinite_replies() -> tuple[str, ...]:
     """The lines of ``NONFINITE_REPLIES``, which is emptied."""
     lines = tuple(NONFINITE_REPLIES)
@@ -471,6 +505,7 @@ class Cluster:
                 reply["normal_diagonal"] = np.array(
                     np.diagonal(results.normal, axis1=-2, axis2=-1), dtype=np.float64
                 )
+            _trace_reply(header["mode"], results, leaves)
         if results.outputs:
             # The outputs of this process's source lanes, as one array after the level sums.
             layout, pieces = [], []
