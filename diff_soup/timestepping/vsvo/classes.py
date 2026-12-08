@@ -408,6 +408,16 @@ class _VSVOSolver(eqx.Module):
         warn_if_float32_on_cpu(precision, y0, theta, t_span)
 
         eff_adjoint = adjoint if adjoint is not None else self.adjoint
+        if (
+            getattr(self, "sensitivity_error", False)
+            and eff_adjoint is not None
+            and (not eff_adjoint.is_forward_only or getattr(eff_adjoint, "composable", False))
+        ):
+            raise ConfigurationError(
+                "sensitivity_error=True puts forward tangents into the step control and "
+                "supports the default forward mode only; got adjoint "
+                f"{type(eff_adjoint).__name__}. Use sensitivity_error=False for reverse mode."
+            )
         tol_record, eff_rtol, eff_atol, atol_rows, ic_tol, ic_rtol, eff_ntf = _tolerance_wiring(
             tolerances, problem, self
         )
@@ -525,6 +535,11 @@ class JIDA(_VSVOSolver):
             structure.
         adjoint: The default differentiation strategy, where `None` is forward mode and
             `CheckpointAdjoint()` supports `jax.grad`.
+        sensitivity_error: `True` puts the forward tangents of a differentiated solve into the local
+            error test and the choice of order and step, with the state's weights, so the tangents
+            are controlled to the same tolerances as the state. Seed them like the state, for example
+            per unit of relative parameter change. `False` (default) controls the state alone. A solve
+            that is not differentiated is unchanged. Forward mode (`jax.jvp`, `jax.jacfwd`) only.
     """
 
     method_source = "ida"
@@ -539,6 +554,7 @@ class JIDA(_VSVOSolver):
     # instance rides as static metadata).
     id: Any = eqx.field(static=True, default=None, converter=_normalize_id_mask)
     adjoint: Any = eqx.field(static=True, default=None)
+    sensitivity_error: bool = eqx.field(static=True, default=False)
 
     def __post_init__(self) -> None:
         """Validate the initialization mode.
@@ -593,6 +609,7 @@ class JIDA(_VSVOSolver):
             id=self.id,
             ic_mode=self.ic_mode,
             jacobian_values_dtype=precision.jacobian_values_dtype,
+            sensitivity_error=self.sensitivity_error,
             **options,
         )
 

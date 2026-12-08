@@ -382,6 +382,11 @@ class IDAEngine(eqx.Module):
         controller_law: The flash controller's step-size law (``"pi"`` or
             ``"h211b"``); read only under ``controller_mode="flash"``.
         trace_kind: The per-step trace family name.
+        sensitivity_error: Whether the local-error test and the order and step
+            choice also measure the forward tangents of the step, with the
+            state's weights (see
+            [wrms_norm_with_tangents][diff_soup.utils.weights.wrms_norm_with_tangents]).
+            Without differentiation the solve is unchanged.
     """
 
     backend: Any = eqx.field(static=True)
@@ -401,6 +406,7 @@ class IDAEngine(eqx.Module):
     jacobian_values_dtype: Any = eqx.field(static=True, default=None)
     ic_tol: Optional[float] = eqx.field(static=True, default=None)
     ic_rtol: Optional[float] = eqx.field(static=True, default=None)
+    sensitivity_error: bool = eqx.field(static=True, default=False)
 
     # -- helpers -----------------------------------------------------------
     def _id_mask(self, problem, dtype) -> jax.Array:
@@ -869,7 +875,15 @@ class IDAEngine(eqx.Module):
 
         # Step 6 -- local-error test.
         error_test_fail, knew, err_k, err_km1, err_km2, enorm_k = ida_test_error(
-            ck, nls.ee, phi_star, sigma, st.kk, ewt, id_mask, self.suppressalg
+            ck,
+            nls.ee,
+            phi_star,
+            sigma,
+            st.kk,
+            ewt,
+            id_mask,
+            self.suppressalg,
+            tangents=self.sensitivity_error,
         )
         did_converge = jnp.asarray(nls.converged, jnp.bool_)
         if adaptive:
@@ -962,6 +976,7 @@ class IDAEngine(eqx.Module):
             hmax_inv,
             hmin,
             ns_for_raise_gate=(flash_k_run_now if self.controller_mode == "flash" else None),
+            tangents=self.sensitivity_error,
         )
         next_step = replay_decisions(
             _decision_part(decision, 7, 10),
@@ -1408,6 +1423,7 @@ def _build_ida_engine(
     jacobian_values_dtype=None,
     ic_tol=None,
     ic_rtol=None,
+    sensitivity_error=False,
 ):
     """Construct the engine (uncached).
 
@@ -1432,6 +1448,7 @@ def _build_ida_engine(
         jacobian_values_dtype=jacobian_values_dtype,
         ic_tol=None if ic_tol is None else float(ic_tol),
         ic_rtol=None if ic_rtol is None else float(ic_rtol),
+        sensitivity_error=bool(sensitivity_error),
     )
 
 
@@ -1452,6 +1469,7 @@ def ida_engine(
     jacobian_values_dtype=None,
     ic_tol: Optional[float] = None,
     ic_rtol: Optional[float] = None,
+    sensitivity_error: bool = False,
 ) -> IDAEngine:
     """Build the implicit-DAE engine kernel from a solver profile.
 
@@ -1491,6 +1509,8 @@ def ida_engine(
             (``None`` = derived from ``atol``).
         ic_rtol: Relative tolerance of the consistent-initialization solve
             (``None`` = ``rtol``).
+        sensitivity_error: Measure the forward tangents in the local-error
+            test and the order and step choice.
 
     Returns:
         The configured [IDAEngine][].
@@ -1510,6 +1530,7 @@ def ida_engine(
             jacobian_values_dtype,
             None if ic_tol is None else float(ic_tol),
             None if ic_rtol is None else float(ic_rtol),
+            bool(sensitivity_error),
         )
     except TypeError:
         # A per-row atol (or another unhashable input) cannot key the memo;
@@ -1528,6 +1549,7 @@ def ida_engine(
             jacobian_values_dtype,
             ic_tol,
             ic_rtol,
+            sensitivity_error,
         )
 
 

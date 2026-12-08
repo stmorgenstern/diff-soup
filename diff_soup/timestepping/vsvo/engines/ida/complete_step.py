@@ -24,7 +24,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 
-from diff_soup.utils.weights import wrms_norm
+from diff_soup.utils.weights import wrms_norm, wrms_norm_with_tangents
 
 from .state import MAXORD, MXORDP1, IDAState
 
@@ -153,6 +153,7 @@ def ida_complete_step(
     hmin: jax.Array,
     maxord: int = MAXORD,
     ns_for_raise_gate: jax.Array | None = None,
+    tangents: bool = False,
 ) -> tuple[IDAState, jax.Array, jax.Array]:
     """Complete an accepted step: choose the next order and step.
 
@@ -186,6 +187,8 @@ def ida_complete_step(
             counter the raise gate would never open once the step size moves
             every step. Only the raise gate reads this value; the
             coefficient recurrences keep reading ``ns``.
+        tangents: When set, the order-``k+1`` error norm is raised to the
+            largest norm of its forward tangents, as in the error test.
 
     Returns:
         A 3-tuple ``(new_state, phase_action, err_knew)``: the updated state
@@ -229,7 +232,8 @@ def ida_complete_step(
     # order-(k+1) estimate carries NO sigma factor.
     kp1_idx = jnp.clip(kk + 1, 0, MXORDP1 - 1)
     mask = id_mask if suppressalg else None
-    enorm_kp1 = wrms_norm(ee - phi[kp1_idx], ewt, mask=mask)
+    norm = wrms_norm_with_tangents if tangents else wrms_norm
+    enorm_kp1 = norm(ee - phi[kp1_idx], ewt, mask=mask)
     err_kp1 = enorm_kp1 / (kk + 2).astype(dtype)
 
     ns_gate = ns if ns_for_raise_gate is None else ns_for_raise_gate

@@ -447,3 +447,48 @@ def test_a_tight_atol_solve_finishes_where_its_corrections_reach_the_rounding_fl
     assert solution.result == ds.RESULT.SUCCESS
     exact = jax.vmap(analytical, in_axes=(0, None))(ts, theta)
     np.testing.assert_allclose(solution.ys, exact, rtol=0.0, atol=_FLOOR_BOUND)
+
+
+def _van_der_pol_end(theta, rtol, sensitivity_error=False, adjoint=None):
+    """The end state of van der Pol at mu = theta over (0, 20) and the accepted steps."""
+    solution = ds.pdesolve(
+        ds.MassProblem(
+            rhs=lambda t, y, theta, control: jnp.stack(
+                (y[1], theta * ((1.0 - y[0] ** 2) * y[1] - y[0]))
+            ),
+            mass=ds.MassOperator.identity(2),
+            structure=ds.DAEStructure(differential_vars=np.ones((2,), dtype=bool)),
+        ),
+        ds.JIDA(linear="dense", rtol=rtol, atol=rtol * 1e-2, sensitivity_error=sensitivity_error),
+        (0.0, 20.0),
+        jnp.asarray([2.0, 0.0]),
+        theta=theta,
+        dt0=1e-6,
+        max_steps=20000,
+        adjoint=adjoint,
+    )
+    return solution.ys[-1], solution.stats.accepts.astype(jnp.float64)
+
+
+# measured: see the test's docstring numbers, CPU workstation 2026-12-07,
+# pytest tests/public_api/test_time_stepping.py
+def test_the_sensitivity_error_test_controls_the_tangents_and_leaves_the_plain_solve():
+    """Van der Pol at mu = 8, rtol 1e-4: with sensitivity_error=True the solve without
+    derivatives is the same, the forward derivative of the end state takes more steps and is
+    closer to the derivative at rtol 1e-10, and reverse mode is refused."""
+    theta = jnp.asarray(8.0)
+
+    def derivative(rtol, on):
+        # a tangent per unit of relative change of mu
+        return jax.jvp(lambda th: _van_der_pol_end(th, rtol, on), (theta,), (theta,))
+
+    (_, steps_off), (dy_off, _) = derivative(1e-4, False)
+    (_, steps_on), (dy_on, _) = derivative(1e-4, True)
+    _, (dy_ref, _) = derivative(1e-10, False)
+    np.testing.assert_array_equal(
+        _van_der_pol_end(theta, 1e-4, True)[0], _van_der_pol_end(theta, 1e-4, False)[0]
+    )
+    assert float(steps_on) > float(steps_off)
+    assert float(jnp.linalg.norm(dy_on - dy_ref)) < float(jnp.linalg.norm(dy_off - dy_ref))
+    with pytest.raises(ds.ConfigurationError, match="sensitivity_error"):
+        jax.grad(lambda th: _van_der_pol_end(th, 1e-4, True, ds.CheckpointAdjoint())[0][0])(theta)

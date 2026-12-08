@@ -12,7 +12,7 @@ from __future__ import annotations
 import jax
 import jax.numpy as jnp
 
-from diff_soup.utils.weights import wrms_norm
+from diff_soup.utils.weights import wrms_norm, wrms_norm_with_tangents
 
 from .state import MXORDP1
 
@@ -29,6 +29,7 @@ def ida_test_error(
     ewt: jax.Array,
     id_mask: jax.Array,
     suppressalg: bool,
+    tangents: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
     """Run the local-error accept/reject test and propose the next order.
 
@@ -62,6 +63,9 @@ def ida_test_error(
             shape ``(n,)``.
         suppressalg: When set, algebraic rows are excluded from every error
             norm this test forms (never from Newton convergence norms).
+        tangents: When set, every error norm this test forms is raised to the
+            largest norm of its forward tangents
+            ([wrms_norm_with_tangents][diff_soup.utils.weights.wrms_norm_with_tangents]).
 
     Returns:
         A 6-tuple ``(error_test_fail, knew, err_k, err_km1, err_km2,
@@ -73,22 +77,23 @@ def ida_test_error(
     kk = jnp.asarray(kk)
     dtype = ee.dtype
     mask = id_mask if suppressalg else None
+    norm = wrms_norm_with_tangents if tangents else wrms_norm
 
     kk_idx = jnp.clip(kk, 0, MXORDP1 - 1)
     km1_idx = jnp.clip(kk - 1, 0, MXORDP1 - 1)
     km2_idx = jnp.clip(kk - 2, 0, MXORDP1 - 1)
 
-    enorm_k = wrms_norm(ee, ewt, mask=mask)
+    enorm_k = norm(ee, ewt, mask=mask)
     err_k = sigma[kk_idx] * enorm_k
     terr_k = (kk + 1).astype(dtype) * err_k
 
     delta_km1 = phi[kk_idx] + ee
-    enorm_km1 = wrms_norm(delta_km1, ewt, mask=mask)
+    enorm_km1 = norm(delta_km1, ewt, mask=mask)
     err_km1_raw = sigma[km1_idx] * enorm_km1
     terr_km1 = kk.astype(dtype) * err_km1_raw
 
     delta_km2 = phi[km1_idx] + delta_km1
-    enorm_km2 = wrms_norm(delta_km2, ewt, mask=mask)
+    enorm_km2 = norm(delta_km2, ewt, mask=mask)
     err_km2_raw = sigma[km2_idx] * enorm_km2
     terr_km2 = (kk - 1).astype(dtype) * err_km2_raw
 
