@@ -207,7 +207,9 @@ lowered = ds.lower(study)
   coordinates are named by member, `k@A` and `k@B`, in the reports.
 - Bounds are those declared on the handle in each experiment, and a
   tied handle declares the same bounds in every experiment
-  ([box bounds](fitting.md#box-bounds)).
+  ([box bounds](fitting.md#box-bounds)). `bounds=` on the study narrows
+  them for chosen members, such as `bounds={k: {"A": (1.0, 50.0)}}`
+  ([boxes per member](fitting.md#boxes-per-member)).
 - `layout=` on `ds.lower` places the experiments across several devices
   ([multi-GPU parallelism](multi-gpu.md)).
 - `lowered.n_params` is the length of the joint decision vector.

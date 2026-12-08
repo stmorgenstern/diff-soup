@@ -153,6 +153,7 @@ class InferenceProblem(EstimationProblem):
                 clusters=None if isinstance(study.parameters, Hierarchy) else study.clusters,
                 independent=study.independent,
                 reads=study.reads,
+                bounds=study.bounds,
             )
         super().__init__(
             study,
@@ -274,7 +275,7 @@ class InferenceProblem(EstimationProblem):
             The problem with `x0` set to `start`.
 
         Raises:
-            ValueError: If `start` has another parameter layout or shape.
+            ValueError: If `start` has another parameter layout or shape, or lies outside a box of the study's `bounds=`.
         """
         from diff_soup.optimization.inference.fitting._layout import resolve_point
 
@@ -284,9 +285,18 @@ class InferenceProblem(EstimationProblem):
                 f"InferenceProblem.with_start: start has shape {values.shape}; expected "
                 f"{self.x0.shape}."
             )
+        self._refuse_start_outside_boxes(values, where="InferenceProblem.with_start")
         result = copy.copy(self)
         object.__setattr__(result, "_x0", values)
         return result
+
+    def _refuse_start_outside_boxes(self, point: ArrayLike, *, where: str) -> None:
+        """Refuse a start outside a box of the study's ``bounds=``; a start on a side is accepted.
+
+        Raises:
+            ValueError: If a boxed coordinate of ``point`` lies outside its box.
+        """
+        self.study._refuse_outside_boxes(self, point, where=where)
 
     def finalize_opt_result(self, result, *, optimizer):
         """Attach the objective and each experiment's fitted parameter values."""

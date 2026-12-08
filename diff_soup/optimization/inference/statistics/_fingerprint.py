@@ -435,6 +435,7 @@ def study_content_fingerprint(
     clusters: Mapping[str, tuple],
     independent: bool,
     reads: str = "all",
+    bounds: list | tuple = (),
 ) -> str:
     """Hash the complete executable/statistical Study declaration."""
     recorder = _Recorder()
@@ -539,6 +540,10 @@ def study_content_fingerprint(
     # experiments read the handles they declare, so every other study keeps its fingerprint.
     if reads != "all":
         declaration["reads"] = recorder.record(reads, path="reads")
+    # The boxes Study(bounds=...) gives fitted handles. The entry exists only for a study
+    # that declares some, so every other study keeps its fingerprint.
+    if bounds:
+        declaration["bounds"] = recorder.record(list(bounds), path="bounds")
     return hashlib.sha256(_canonical_json(declaration).encode("utf-8")).hexdigest()
 
 

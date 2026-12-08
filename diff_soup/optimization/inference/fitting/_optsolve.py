@@ -544,7 +544,7 @@ def optsolve(
 
     Raises:
         ConfigurationError: If the optimizer requires a structure the problem does not provide.
-        ValueError: If `resume` or `checkpoint` holds a fit of a different problem.
+        ValueError: If `resume` or `checkpoint` holds a fit of a different problem, or the start lies outside a box of the study's `bounds=`.
     """
     from diff_soup.utils.precision import warn_if_float32_default
 
@@ -562,6 +562,9 @@ def optsolve(
     state = None
     if resume is not None:
         problem, state = _resume_from(problem, resume)
+    refuse_start = getattr(problem, "_refuse_start_outside_boxes", None)
+    if callable(refuse_start):
+        refuse_start(problem.x0, where="optsolve")
     declared_problem = problem
     statistical_problem = (
         declared_problem if isinstance(declared_problem, StatisticalInferenceProblem) else None

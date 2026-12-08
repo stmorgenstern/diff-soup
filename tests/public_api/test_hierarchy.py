@@ -246,3 +246,89 @@ def test_balance_owners_orders_owners_heaviest_first_across_lanes():
     assert [item.id for item in balanced.experiments] == ["b-2", "c-3", "a-0", "a-1"]
     assert balanced.clusters["cell"] == ("b", "c", "a", "a")
     assert inf.balance_owners(experiments, 3)[0].id == "b-2"
+
+
+
+#: Per experiment of the study of member boxes: its id, its cell and its true source.
+BOXED = (("cell-a", "A", -0.05), ("cell-b", "A", 0.0), ("cell-c", "B", 0.05))
+
+
+def _boxed_study(name, boxes):
+    """Three experiments in two cells, one shared rate, one source per experiment.
+
+    ``boxes(decay)`` gives the study's ``bounds=``; the declared source bounds are
+    (-0.25, 0.25).
+    """
+    decay = decay_recipe(name, source=True)
+    experiments = tuple(
+        decay_experiment(decay, owner, source=source, parameters={"cell": cell})
+        for owner, cell, source in BOXED
+    )
+    hierarchy = inf.Hierarchy(
+        levels=("cell",), shared=(decay.rate,), per={"experiment": (decay.source,)}
+    )
+    return decay, inf.Study(experiments, parameters=hierarchy, bounds=boxes(decay))
+
+
+def _member_boxes(decay, upper=0.02):
+    """cell-c's source boxed below its truth 0.05, cell-a's around its truth -0.05."""
+    return {decay.source: {"cell-a": (-0.1, 0.01), "cell-c": (-0.1, upper)}}
+
+
+@pytest.fixture(scope="module")
+def boxed():
+    """A TrustRegion fit of the boxed study, with its step records."""
+    decay, study = _boxed_study("hierarchy_boxes", _member_boxes)
+    steps = []
+
+    class Record(inf.Callback):
+        def on_step(self, info):
+            steps.append(info)
+
+    fit = small_fit(ds.lower(study), inf.TrustRegion(max_steps=20), callbacks=(Record(),))
+    return decay, fit, steps
+
+
+def test_trust_region_keeps_each_member_in_its_own_box(boxed):
+    """A member whose best value lies outside its box ends on the box's side, another ends
+    inside its own box, and every attempt of the fit is accepted."""
+    decay, fit, steps = boxed
+    assert fit.converged
+    # The sides of the boxes; measured cell-c 0.02 - 6.3e-14 and cell-a -0.0782, nine
+    # attempts all accepted, CPU workstation 2026-12-08, pytest tests/public_api/test_hierarchy.py
+    assert float(fit[decay.source]["cell-c"]) <= 0.02
+    np.testing.assert_allclose(float(fit[decay.source]["cell-c"]), 0.02, atol=1e-9)
+    # cell-a's box; measured -0.0782 inside it, the run above
+    assert -0.1 < float(fit[decay.source]["cell-a"]) < 0.01
+    assert all(info.accepted for info in steps)
+
+
+@pytest.mark.parametrize(
+    ("boxes", "match"),
+    [
+        (lambda d: {d.source: {"cell-z": (-0.1, 0.1)}}, "'cell-z', which is not a member"),
+        (lambda d: {d.source: {"cell-a": (-0.5, 0.1)}}, "reaches outside the bounds"),
+        (lambda d: {d.source: {"cell-a": (0.1, 0.1)}}, "lower side is not below"),
+        (lambda d: {d.rate: {"A": (0.2, 0.9)}}, "'rate' is shared"),
+        (lambda d: {d.source: {"cell-a": (0.01, 0.1)}}, "cell-a starts at 0.0, outside its box"),
+    ],
+    ids=("unknown-member", "outside-declared", "empty", "shared", "start-outside"),
+)
+def test_a_study_refuses_a_bad_member_box(boxes, match):
+    """A box for an unknown member, outside the declared bounds, empty, per member of a shared
+    handle, or around a start it excludes, is refused by name."""
+    with pytest.raises(ValueError, match=match):
+        _, study = _boxed_study("hierarchy_bad_boxes", boxes)
+        small_fit(inf.InferenceProblem(study))
+
+
+def test_a_checkpoint_resumes_its_boxes_and_refuses_changed_ones(tmp_path):
+    """A fit resumes from its checkpoint under the same boxes; a changed box is refused."""
+    decay, study = _boxed_study("hierarchy_boxes", _member_boxes)
+    small_fit(ds.lower(study), inf.TrustRegion(max_steps=2), checkpoint=tmp_path)
+    resumed = small_fit(ds.lower(study), inf.TrustRegion(max_steps=20), checkpoint=tmp_path)
+    # The side of the box; measured 0.02 - 6.3e-14, the run above
+    assert float(resumed[decay.source]["cell-c"]) <= 0.02
+    _, changed = _boxed_study("hierarchy_boxes", lambda d: _member_boxes(d, upper=0.03))
+    with pytest.raises(ValueError, match="fingerprint"):
+        small_fit(ds.lower(changed), inf.TrustRegion(max_steps=20), checkpoint=tmp_path)

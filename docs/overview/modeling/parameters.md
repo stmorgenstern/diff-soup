@@ -28,7 +28,8 @@ The options:
 - `bounds=(lo, hi)`: bounds for the fit, applied when the parameter
   is a fitted decision variable. A parameter declared without
   `bounds` is unbounded, and either side may be `None` for a
-  one-sided bound.
+  one-sided bound. A study may narrow them for some of its members
+  ([box bounds](../inference/fitting.md#box-bounds)).
 - `prior=`: a declared prior, consumed by MAP estimation.
 
 `spec.param` returns a handle for later access. The fit layer

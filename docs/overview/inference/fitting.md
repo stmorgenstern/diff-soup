@@ -415,7 +415,8 @@ that parameter is fitted. The optimizer keeps every trial inside the
 box, and convergence is tested on the projected gradient, which is zero
 on an active bound. A parameter fitted across several experiments
 declares the same bounds in each of them
-([hierarchical fits](hierarchical.md)).
+([hierarchical fits](hierarchical.md)), and a study may narrow them per
+member ([boxes per member](#boxes-per-member)).
 
 For example, to bound \(D\) below the generating value:
 
@@ -442,6 +443,36 @@ result.projected_grad_norm    # 0.0, stationary on the bound
 
 `result.projected_grad_norm` is the convergence measure with bounds
 active. It is zero on an active bound, where `result.grad_norm` is not.
+
+### Boxes per member
+
+A parameter with one value per member of a level, such as the starting
+state of each experiment, may need a different box in each member.
+`Study(bounds=...)` narrows the declared bounds member by member. With
+the particles of [hierarchical fits](hierarchical.md):
+
+```python
+study = ds.optimization.inference.Study(experiments, parameters=hierarchy, bounds={
+    k: {"A": (5.0, 50.0), "B": (1.0, 20.0)},    # particle C keeps the declared (0.1, 1e3)
+    D: (1e3, 1e5),                              # a shared handle takes one box
+})
+```
+
+- A handle maps to one `(lower, upper)` pair, which every member of its
+  level takes, or to a mapping from member to pair. A member is the
+  label its experiments name in `parameters=`, or the experiment's `id`
+  for a handle placed at `"experiment"`.
+- A member that is not named keeps the declared bounds. Every box lies
+  inside them, and `None` leaves a side open where the declaration does.
+- The boxes become the bounds of the member's coordinates, which every
+  optimizer keeps and the profile and the bootstrap read. They are part of the
+  study's fingerprint, so a checkpoint saved under other boxes is
+  refused.
+- A fit refuses a start outside a member's box, as does `with_start`. A
+  start on a side is accepted. Give the start with `with_start` when the
+  declared value lies outside the box.
+- A box whose sides are equal is refused. A value held fixed goes in
+  `Experiment(inputs=...)` or the optimizer's `fixed_indices=`.
 
 ## Fit diagnostics
 

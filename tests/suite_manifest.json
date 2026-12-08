@@ -1,16 +1,16 @@
 {
   "budgets": {
     "test_files": 55,
-    "test_functions": 531,
-    "collected_tests": 911,
-    "source_lines": 19239
+    "test_functions": 534,
+    "collected_tests": 918,
+    "source_lines": 19325
   },
   "tier_budgets": {
     "public_api": {
       "files": 22,
-      "functions": 226,
-      "collected": 367,
-      "lines": 7273
+      "functions": 229,
+      "collected": 374,
+      "lines": 7359
     },
     "contracts": {
       "files": 23,
@@ -278,7 +278,7 @@
     },
     {
       "file": "tests/public_api/test_hierarchy.py",
-      "feature": "Hierarchies and studies: Study across builds, ParameterSet layouts and clusters, handle lookup in joint results, warm starts, rejected trials and their owners, balance_owners"
+      "feature": "Hierarchies and studies: Study across builds, ParameterSet layouts and clusters, handle lookup in joint results, warm starts, rejected trials and their owners, balance_owners, boxes per member"
     },
     {
       "file": "tests/contracts/test_recipe_handles.py",

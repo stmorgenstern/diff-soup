@@ -120,6 +120,130 @@ def _refuse_unread(hierarchy: Hierarchy, tree: Any, experiments: tuple, ids: tup
                 )
 
 
+#: The member key of a box that ``Study(bounds=...)`` gives every member of a handle's level.
+_EVERY = object()
+
+
+def _box(value: Any, *, where: str) -> tuple:
+    """``value`` as a ``(lower, upper)`` box of floats, ``None`` on an open side.
+
+    Raises:
+        TypeError: If ``value`` is not a pair of numbers or ``None``.
+        ValueError: If a side is not finite, or the lower side is not below the upper.
+    """
+    if not isinstance(value, (tuple, list)) or len(value) != 2:
+        raise TypeError(
+            f"Study bounds= gives {where} {value!r}; a box is a (lower, upper) pair of numbers, "
+            "with None for an open side."
+        )
+    sides = []
+    for side in value:
+        if side is None:
+            sides.append(None)
+            continue
+        try:
+            if isinstance(side, (bool, str)) or np.ndim(side) != 0:
+                raise TypeError
+            side = float(side)
+        except (TypeError, ValueError):
+            raise TypeError(
+                f"Study bounds= gives {where} {value!r}; a box is a (lower, upper) pair of "
+                "numbers, with None for an open side."
+            ) from None
+        if not np.isfinite(side):
+            raise ValueError(
+                f"Study bounds= gives {where} {value!r}; a side is a finite number, or None "
+                "for an open side."
+            )
+        sides.append(side)
+    lower, upper = sides
+    if lower is not None and upper is not None and not lower < upper:
+        raise ValueError(
+            f"Study bounds= gives {where} the box ({lower}, {upper}), whose lower side is not "
+            "below its upper side. To hold a value fixed, fix it in Experiment(inputs=...) or "
+            "with the optimizer's fixed_indices=."
+        )
+    return lower, upper
+
+
+def _member_boxes(bounds: Any, parameters: Any, clusters: Mapping) -> tuple:
+    """The boxes ``Study(bounds=...)`` declares, checked against the study's members.
+
+    Returns ``(declared, boxes)``: ``declared`` the declaration as a read-only
+    mapping from handle to its box, or to a read-only mapping from member to
+    box; ``boxes`` a mapping from ``(handle name, member)`` to the box, with
+    ``_EVERY`` as the member of a box that every member of the level takes.
+
+    Raises:
+        TypeError: If ``bounds`` is not a mapping from handles, or a box is not
+            a pair of numbers.
+        ValueError: If a handle is not placed in ``parameters``, a shared handle
+            is given boxes per member, a member is not one of its level's, or a
+            box is malformed.
+    """
+    if bounds is None:
+        return MappingProxyType({}), {}
+    if not isinstance(bounds, Mapping):
+        raise TypeError(
+            "Study bounds= maps a fitted handle to its (lower, upper) box, or to a mapping "
+            f"from member to box; got {type(bounds).__name__}."
+        )
+    placed = {handle.identity: handle for handle in parameters.handles}
+    declared, boxes = {}, {}
+    for handle, value in bounds.items():
+        identity = getattr(handle, "identity", None)
+        if identity not in placed:
+            raise ValueError(
+                f"Study bounds= names {getattr(handle, 'name', handle)!r}, which the study's "
+                f"{type(parameters).__name__} does not place; its handles are "
+                f"{[h.name for h in parameters.handles]}."
+            )
+        handle = placed[identity]
+        name = handle.name
+        level = parameters.cluster_for(handle)
+        if not isinstance(value, Mapping):
+            box = _box(value, where=repr(name))
+            declared[handle] = box
+            boxes[(name, _EVERY)] = box
+            continue
+        if level is None:
+            raise ValueError(
+                f"Study bounds= gives {name!r} a box per member, and {name!r} is shared: it has "
+                "one value for the whole study. Give it one (lower, upper) pair."
+            )
+        members = _unique_in_order(clusters[level])
+        own = {}
+        for member, item in value.items():
+            if member not in members:
+                raise ValueError(
+                    f"Study bounds= gives {name!r} a box for {member!r}, which is not a member "
+                    f"of its level {level!r}; the members are {list(members)}."
+                )
+            box = _box(item, where=f"{name}@{member}")
+            own[member] = box
+            boxes[(name, member)] = box
+        declared[handle] = MappingProxyType(own)
+    return MappingProxyType(declared), boxes
+
+
+def _box_record(boxes: Mapping) -> list:
+    """The boxes of ``Study(bounds=...)`` in a canonical order, for the study's fingerprint."""
+    rows = (
+        [name, None if member is _EVERY else str(member), lower, upper]
+        for (name, member), (lower, upper) in boxes.items()
+    )
+    return sorted(rows, key=lambda row: (row[0], row[1] is not None, str(row[1])))
+
+
+def _inside(box: tuple, declared: tuple | None) -> bool:
+    """Whether ``box`` lies inside the ``declared`` box (``None`` is unbounded)."""
+    lower, upper = box
+    outer_lower, outer_upper = declared or (None, None)
+    if outer_lower is not None and (lower is None or lower < outer_lower):
+        return False
+    return not (outer_upper is not None and (upper is None or upper > outer_upper))
+
+
 def _experiment_rows(experiment: Experiment) -> int:
     """The number of observed values an experiment contributes: its residual rows."""
     return sum(
@@ -190,6 +314,7 @@ def balance_owners(
             parameters=study.parameters,
             independent=study.independent,
             reads=study.reads,
+            bounds=study.bounds,
         )
     return Study(
         reordered,
@@ -198,6 +323,7 @@ def balance_owners(
             name: tuple(study.clusters[name][index] for index in order) for name in study.clusters
         },
         independent=study.independent,
+        bounds=study.bounds,
     )
 
 
@@ -213,6 +339,7 @@ class Study:
         clusters: A mapping from cluster name to one owner label per experiment, for a `ds.ParameterSet` only.
         independent: Whether the experiments are independent, which must be `True` for several experiments under a `ds.ParameterSet`.
         reads: Which experiments read a placed handle. `"all"`: every experiment, whose model must declare every handle. `"declared"`: the experiments whose model declares the handle's name, with a [Hierarchy][diff_soup.optimization.inference.Hierarchy] only. Each shared handle then needs one such experiment, and each handle of a level one below every member of that level. The bounds and priors of a handle come from those experiments alone, and each experiment's solve is differentiated against the coordinates it reads.
+        bounds: Boxes that narrow the declared bounds of fitted handles: a mapping from a handle to one `(lower, upper)` pair, or to a mapping from member to its pair. A member is a label its experiments name in `parameters=`, an experiment id for a handle placed at `"experiment"`, or an owner of `clusters=`. A member that is not named keeps the declared bounds, and every box lies inside them.
     """
 
     experiments: tuple[Experiment, ...]
@@ -221,6 +348,7 @@ class Study:
     independent: bool
     fingerprint: str
     reads: str
+    bounds: Mapping
 
     def __init__(
         self,
@@ -230,6 +358,7 @@ class Study:
         clusters: Mapping[str, Iterable[object]] | None = None,
         independent: bool | None = None,
         reads: str = "all",
+        bounds: Mapping | None = None,
     ):
         """Validate statistical independence and cluster alignment once.
 
@@ -247,7 +376,10 @@ class Study:
                 experiment's model lacks a handle; with ``"declared"``, if
                 ``parameters`` is a ``ParameterSet``, no experiment declares a
                 shared handle, or no experiment below a member declares a
-                handle of that member's level.
+                handle of that member's level. Also if ``bounds`` names a
+                handle the study does not place, gives a shared handle a box
+                per member, names a member its level does not have, or gives
+                a box that is empty or reaches outside the declared bounds.
         """
         if reads not in READS:
             raise ValueError(f"Study reads= is 'all' or 'declared'; got {reads!r}.")
@@ -382,6 +514,7 @@ class Study:
             resolved_clusters[EXPERIMENT] = experiment_ids
             recorded_clusters = {}
 
+        declared_boxes, boxes = _member_boxes(bounds, parameters, resolved_clusters)
         digest = study_content_fingerprint(
             experiments=experiments,
             experiment_ids=experiment_ids,
@@ -389,6 +522,7 @@ class Study:
             clusters=recorded_clusters,
             independent=bool(independent),
             reads=reads,
+            bounds=_box_record(boxes),
         )
         object.__setattr__(self, "experiments", experiments)
         object.__setattr__(self, "parameters", parameters)
@@ -396,7 +530,11 @@ class Study:
         object.__setattr__(self, "independent", bool(independent))
         object.__setattr__(self, "fingerprint", digest)
         object.__setattr__(self, "reads", reads)
-        self._joint_bounds()
+        object.__setattr__(self, "bounds", declared_boxes)
+        object.__setattr__(self, "_boxes", boxes)
+        group_bounds, boxed = self._bounds_by_group()
+        object.__setattr__(self, "_group_bounds", group_bounds)
+        object.__setattr__(self, "_boxed_groups", boxed)
 
     @property
     def experiment_ids(self) -> tuple:
@@ -471,10 +609,28 @@ class Study:
         return self._ownership_clusters()
 
     def _joint_bounds(self) -> Bounds | None:
-        """Use each experiment's declaration and reject incompatible tied bounds."""
+        """The bounds of every parameter group, or ``None`` when no group is bounded."""
+        return Bounds(spec=self._group_bounds) if self._group_bounds else None
+
+    def _bounds_by_group(self) -> tuple[dict, dict]:
+        """The box of every bounded parameter group, and the groups ``bounds=`` boxes.
+
+        A group takes its box from ``Study(bounds=...)`` when that names its
+        member (or every member of its level), else from its experiments'
+        declarations, which must agree within a group. Returns ``(bounds,
+        boxed)``: ``bounds`` maps a group name to its ``(lower, upper)``,
+        ``boxed`` maps each group boxed by ``Study(bounds=...)`` to its label
+        (``name`` or ``name@member``) and box.
+
+        Raises:
+            ValueError: If the declared bounds of a group disagree between its
+                experiments, or a box reaches outside them.
+        """
         result = {}
+        boxed = {}
         seen = {}
         ownership_clusters = set(self._tied_clusters())
+        single = len(self.experiments) == 1
         for index, experiment in enumerate(self.experiments):
             for handle in self.parameters.handles:
                 if not self._reads(index, handle):
@@ -482,12 +638,11 @@ class Study:
                 own = experiment._declarations[handle.name]
                 bounds = getattr(own, "bounds", None)
                 cluster = self.parameters.cluster_for(handle)
-                if cluster is None:
+                member = None if cluster is None else self.clusters[cluster][index]
+                if cluster is None or single:
                     group = handle.name
                 else:
-                    owner = (
-                        self.clusters[cluster][index] if cluster in ownership_clusters else index
-                    )
+                    owner = member if cluster in ownership_clusters else index
                     group = f"{handle.name}@{owner}"
                 if group in seen:
                     previous_id, previous_bounds = seen[group]
@@ -496,9 +651,46 @@ class Study:
                             f"tied parameter group {group!r} has disagreeing bounds: experiment {previous_id!r} declares {previous_bounds}, experiment {self.experiment_ids[index]!r} declares {bounds}; bounds within a shared group or owner must agree"
                         )
                 seen[group] = self.experiment_ids[index], bounds
-                if bounds is not None:
-                    result[group] = bounds
-        return Bounds(spec=result) if result else None
+                box = self._boxes.get((handle.name, member), self._boxes.get((handle.name, _EVERY)))
+                if box is None:
+                    if bounds is not None:
+                        result[group] = bounds
+                    continue
+                label = handle.name if member is None else f"{handle.name}@{member}"
+                if not _inside(box, bounds):
+                    raise ValueError(
+                        f"Study bounds= gives {label} the box {box}, which reaches outside the "
+                        f"bounds {bounds or (None, None)} that experiment "
+                        f"{self.experiment_ids[index]!r} declares for {handle.name!r}; a box "
+                        "lies inside the declared bounds."
+                    )
+                result[group] = box
+                boxed[group] = (label, box)
+        return result, boxed
+
+    def _refuse_outside_boxes(self, problem: Any, point: Any, *, where: str) -> None:
+        """Refuse a start of ``problem`` that lies outside a box of ``Study(bounds=...)``.
+
+        A start on a side is accepted; the solvers move it inside.
+
+        Raises:
+            ValueError: If a coordinate of a boxed group lies outside its box.
+        """
+        if not self._boxed_groups:
+            return
+        columns = dict(zip(problem.param_group_names, problem.param_group_cols))
+        point = np.asarray(point)
+        for group, (label, (lower, upper)) in self._boxed_groups.items():
+            values = point[np.asarray(columns[group], dtype=int)]
+            low = -np.inf if lower is None else lower
+            high = np.inf if upper is None else upper
+            outside = values[(values < low) | (values > high)]
+            if outside.size:
+                raise ValueError(
+                    f"{where}: {label} starts at {float(outside[0])!r}, outside its box "
+                    f"({lower}, {upper}) from Study(bounds=...). Start it inside the box, "
+                    "for example with with_start."
+                )
 
     def compile_inference_problem(
         self, *, layout: Layout | None = None, state_prior: Any = None
@@ -534,9 +726,11 @@ class Study:
                 "that are meant to share the mesh."
             )
         if len(self.experiments) == 1:
+            # The declared bounds bound a single experiment's fit unless bounds= narrows them.
             return self.experiments[0].as_inference_problem(
                 state_prior=state_prior,
                 parameters=self._parameter_groups(self.experiments[0].model),
+                bounds=self._joint_bounds() if self._boxes else None,
             )
         if isinstance(self.parameters, Hierarchy):
             return self._compile_hierarchy(layout, state_prior)
