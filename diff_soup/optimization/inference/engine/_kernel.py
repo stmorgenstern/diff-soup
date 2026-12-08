@@ -22,10 +22,11 @@ never by the number of unknowns of its model:
 ==============  ==============================================================
 mode            returns
 ==============  ==============================================================
-``value``       the cost, half the squared whitened residual
+``value``       the cost, half the squared whitened residual, and the
+                predicted observables at the sample times
 ``blocks``      the cost, ``J^T J`` and ``J^T r`` in narrow coordinates
 ``gradient``    the cost and ``J^T r`` in narrow coordinates
-``observe``     the predicted observables at the sample times
+``observe``     the same as ``value``: one program serves both modes
 ``hessian``     the cost, its exact Hessian and its gradient in narrow
                 coordinates, the gradient by reverse mode and the Hessian by
                 forward mode over it
@@ -542,15 +543,19 @@ def _zero_where_failed(status: LaneStatus, value: Array) -> Array:
 
 
 def lane_value(program: LaneProgram, point: Array, lane: LaneInputs) -> LaneResult:
-    """The cost of one lane."""
-    rows, outputs, (count, status, work, _predictions, ends) = _solve_lane(program, point, lane)
+    """The cost of one lane, and its predicted observables at its sample times.
+
+    The predictions come from the same solve as the cost, so the ``value`` and
+    ``observe`` modes run one compiled program.
+    """
+    rows, outputs, (count, status, work, predictions, ends) = _solve_lane(program, point, lane)
     return LaneResult(
         status=status,
         cost=0.5 * rows @ rows,
         rows=count,
         normal=None,
         gradient=None,
-        observables=None,
+        observables=predictions,
         work=work,
         ends=ends,
         outputs=outputs,
@@ -694,19 +699,8 @@ def lane_hessian(program: LaneProgram, point: Array, lane: LaneInputs) -> LaneRe
 
 
 def lane_observe(program: LaneProgram, point: Array, lane: LaneInputs) -> LaneResult:
-    """The predicted observables of one lane at its sample times."""
-    rows, outputs, (count, status, work, predictions, ends) = _solve_lane(program, point, lane)
-    return LaneResult(
-        status=status,
-        cost=0.5 * rows @ rows,
-        rows=count,
-        normal=None,
-        gradient=None,
-        observables=predictions,
-        work=work,
-        ends=ends,
-        outputs=outputs,
-    )
+    """The predicted observables of one lane at its sample times: [lane_value][diff_soup.optimization.inference.engine._kernel.lane_value]."""
+    return lane_value(program, point, lane)
 
 
 def lane_frozen(
@@ -738,7 +732,7 @@ _LANE_FUNCTIONS = {
     "blocks": lane_blocks,
     KEEPING_BLOCKS: lane_keeping_blocks,
     "gradient": lane_gradient,
-    "observe": lane_observe,
+    "observe": lane_value,
     "hessian": lane_hessian,
     "frozen": lane_frozen,
 }

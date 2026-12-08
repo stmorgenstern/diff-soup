@@ -682,6 +682,7 @@ def prepare(lanes: BatchedLanes, *, modes: Any = None, setup: Mapping) -> Prepar
                 dataclasses.replace(
                     compiled,
                     bucket=int(entry.bucket),
+                    mode=public_mode(entry.mode),
                     trace_seconds=None,
                     lowering_seconds=None,
                     compile_seconds=None,
@@ -690,7 +691,8 @@ def prepare(lanes: BatchedLanes, *, modes: Any = None, setup: Mapping) -> Prepar
                 )
             )
             continue
-        records.append(compiled)
+        # The record of the mode asked for: an observe program is compiled as the value program.
+        records.append(dataclasses.replace(compiled, mode=public_mode(entry.mode)))
         spent = (compiled.trace_seconds, compiled.lowering_seconds, compiled.compile_seconds)
         for stage, stage_seconds in zip(_PROGRAM_STAGES, spent):
             stages[f"bucket {entry.bucket} {entry.mode} {stage}"] = stage_seconds

@@ -76,7 +76,6 @@ from diff_soup._errors import BackendError
 from diff_soup.optimization.inference.engine import _batched
 from diff_soup.optimization.inference.engine import _prepare as preparing
 from diff_soup.optimization.inference.engine import _transport as transports
-from diff_soup.optimization.inference.engine._kernel import KEEPING_BLOCKS
 from diff_soup.optimization.inference.engine._ledger import attributed_seconds
 from diff_soup.optimization.inference.engine._levels import (
     LevelBlocks,
@@ -542,7 +541,9 @@ class Cluster:
                                 host_bytes=None,
                                 cache=preparing.REUSED,
                             )
-                        records.append(dataclasses.replace(record, bucket=index, rank=self.rank))
+                        records.append(
+                            dataclasses.replace(record, bucket=index, rank=self.rank, mode=item.mode)
+                        )
         return tuple(records), tuple(refusals)
 
     def release(self) -> None:
@@ -922,7 +923,7 @@ class Coordinator(Cluster):
             index = int(bucket.index)
             keep = "frozen" in modes or _batched._slot(lanes, index, "frozen") in lanes.programs
             for mode in modes:
-                program_mode = KEEPING_BLOCKS if keep and mode == "blocks" else mode
+                program_mode = _batched._program_mode(mode, keep)
                 key = _batched.ProgramKey(
                     bucket.full_identity, program_mode, _batched._width(lanes, bucket, mode)
                 )

@@ -745,6 +745,18 @@ def _lane_leaves(entry: BucketLanes) -> tuple:
     return tuple((leaf.shape[1:], leaf.dtype.str) for leaf in entry.leaves)
 
 
+def _program_mode(mode: str, keep: bool) -> str:
+    """The mode of the program a bucket runs ``mode`` through.
+
+    The ``observe`` mode runs the ``value`` program, which returns the
+    predictions with the cost; the ``blocks`` mode runs the program that keeps
+    the Jacobians when ``keep``.
+    """
+    if mode == "observe":
+        return "value"
+    return KEEPING_BLOCKS if keep and mode == "blocks" else mode
+
+
 def prepare(
     lanes: BatchedLanes,
     *,
@@ -796,7 +808,7 @@ def prepare(
             continue
         keep = keeping or _slot(lanes, bucket.index, "frozen") in lanes.programs
         for mode in modes:
-            program_mode = KEEPING_BLOCKS if keep and mode == "blocks" else mode
+            program_mode = _program_mode(mode, keep)
             slot = _slot(lanes, bucket.index, mode)
             held = lanes.programs.get(slot)
             if held is not None and held.key.mode == program_mode:

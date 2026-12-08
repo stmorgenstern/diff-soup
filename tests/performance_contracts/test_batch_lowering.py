@@ -1,6 +1,13 @@
-"""Batch lowering: windows and cohort lanes run as true batches and reuse their programs."""
+"""Batch lowering: windows and cohort lanes run as true batches and reuse their programs, in the
+process and, through the persistent compilation cache, in the next one."""
 
 from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
 
 import jax
 import jax.numpy as jnp
@@ -72,3 +79,63 @@ def test_a_reordered_or_reloaded_cohort_reuses_every_compiled_program(cohort):
     reloaded = ds.lower(decay_study(decay, noisy=False), objective=inf.MAP())
     for lowered in (reordered, reloaded):
         assert {record.cache for record in lowered.prepare().records} == {"reused"}
+
+
+def test_the_observe_mode_runs_the_value_program(cohort):
+    """Predictions come from the value program: preparing observe compiles nothing new."""
+    _, _, lowered, _ = cohort
+    assert {record.cache for record in lowered.prepare(modes=("observe",)).records} == {"reused"}
+
+
+#: One process: lower the decay cohort and prepare the modes named on the command line,
+#: then print each program's persistent-cache word.
+_PREPARE_WORKER = r"""
+import json
+import sys
+
+import diff_soup as ds
+from tests.support.inference import decay_recipe, decay_study
+
+study = decay_study(decay_recipe("batch_lowering_restart", source=True))
+report = ds.lower(study).prepare(modes=tuple(sys.argv[1].split(",")))
+print("REPORT " + json.dumps({record.mode: record.cache for record in report.records}))
+"""
+
+
+@pytest.fixture(scope="module")
+def restarts(tmp_path_factory):
+    """Three processes on one persistent cache: value first, then value again, then observe."""
+    env = {key: value for key, value in os.environ.items() if "proxy" not in key.lower()}
+    env.update(
+        JAX_PLATFORMS="cpu",
+        OMP_NUM_THREADS="1",
+        JAX_ENABLE_X64="1",
+        JAX_COMPILATION_CACHE_DIR=str(tmp_path_factory.mktemp("jax-cache")),
+        JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS="0",
+        JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES="-1",
+    )
+    reports = []
+    for modes in ("value", "value", "observe"):
+        run = subprocess.run(
+            [sys.executable, "-c", _PREPARE_WORKER, modes],
+            cwd=Path(__file__).resolve().parents[2],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=110,
+        )
+        assert run.returncode == 0, run.stderr[-4000:]
+        line = next(item for item in run.stdout.splitlines() if item.startswith("REPORT "))
+        reports.append(json.loads(line.removeprefix("REPORT ")))
+    return reports
+
+
+def test_a_second_process_loads_the_programs_of_a_study_from_the_persistent_cache(restarts):
+    """The same study prepared in a new process finds its program on disk."""
+    first, second, _ = restarts
+    assert (first, second) == ({"value": "miss"}, {"value": "hit"})
+
+
+def test_a_new_process_finds_its_observe_program_under_the_value_program(restarts):
+    """A process that only predicts loads the program a fit's value mode wrote."""
+    assert restarts[2] == {"observe": "hit"}
