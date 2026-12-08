@@ -99,6 +99,7 @@ class TrustRegion(OptSolver):
         inner_retreats: How many times a member whose solve fails at its polished point halves its polish step before its polish ends where its experiments solved.
         target_accepted_steps: Ends the fit as `ACCEPTED_STEPS` after this many accepted steps.
         shared_repeats: How many times a `blocks` request of every lane whose shared block is not finite is made again before the attempt raises.
+        polish_skips_unread: If `True`, under `Study(reads="declared")` the polish of a fit nested at a level leaves out the lanes whose models declare no parameter placed at that level or below: their costs and blocks do not depend on the member's values, so the polish keeps those it has instead of solving them again. `False` (default) polishes every lane of the member.
         x_scale: The parameter scaling, `HessianScale()` when `None`, `JacScale()` or a `ConstantScale`, with `JacScale` refused under `hessian="true"`.
         weights: One weight per member of the first level, or a `(level, weights)` pair, multiplying each member's share of the objective.
         weight_priors: If `True`, the weights also multiply each member's prior and regularization terms.
@@ -133,6 +134,7 @@ class TrustRegion(OptSolver):
     inner_retreats: int = eqx.field(static=True)
     target_accepted_steps: Real | None = eqx.field(static=True)
     shared_repeats: int = eqx.field(static=True)
+    polish_skips_unread: bool = eqx.field(static=True)
     x_scale: XScale
     weights: Any
     weight_priors: bool = eqx.field(static=True)
@@ -167,6 +169,7 @@ class TrustRegion(OptSolver):
         inner_retreats: Any = 3,
         target_accepted_steps: Any = None,
         shared_repeats: Any = 2,
+        polish_skips_unread: Any = False,
         x_scale: Any = None,
         weights: Any = None,
         weight_priors: Any = True,
@@ -339,6 +342,7 @@ class TrustRegion(OptSolver):
                 f"TrustRegion shared_repeats must be an integer of at least 0; got {shared_repeats!r}."
             )
         self.shared_repeats = int(shared_repeats)
+        self.polish_skips_unread = bool(polish_skips_unread)
         self.x_scale = x_scale
         self.weights = weights
         self.weight_priors = bool(weight_priors)

@@ -46,6 +46,26 @@ if TYPE_CHECKING:
     from diff_soup.optimization.inference.hierarchical.level_solvers import TrustRegion
 
 
+def _reads_member(route: _LaneRoute, cut: int) -> np.ndarray:
+    """Per lane, whether its experiment's model declares a parameter placed at level ``cut`` or below.
+
+    Under ``Study(reads="declared")`` with a ``Hierarchy`` an experiment reads only the
+    handles its model declares; under any other study every lane reads every level.
+    """
+    from diff_soup.optimization.inference.statistics.hierarchy import Hierarchy
+
+    study = route.problem.study
+    hierarchy = study.parameters
+    count = len(route.ids)
+    if getattr(study, "reads", "all") != "declared" or not isinstance(hierarchy, Hierarchy):
+        return np.ones((count,), dtype=bool)
+    below = set(route.names[cut - 1 :])
+    names = {handle.name for level, handles in hierarchy.per.items() if level in below for handle in handles}
+    experiment = np.asarray(route.nodes[:, route.depth - 1], dtype=np.int64)
+    declared = [set(model._declarations) for model in study.experiments]
+    return np.asarray([bool(names & declared[int(k)]) for k in experiment], dtype=bool)
+
+
 # ---------------------------------------------------------------------------
 # The polish
 # ---------------------------------------------------------------------------
@@ -184,6 +204,11 @@ class _NestedFit(_JointFit):
         self.lane_member = np.where(
             route.outside, -1, np.asarray(route.nodes[:, self.cut - 1], dtype=np.int64)
         )
+        if getattr(solver, "polish_skips_unread", False):
+            # A lane whose model declares no parameter of the cut level or below reads the
+            # outer values alone: the polish leaves it out as it leaves out a lane outside
+            # the levels, and keeps its cost and blocks.
+            self.lane_member = np.where(_reads_member(route, self.cut), self.lane_member, -1)
         if frozen and getattr(route.problem, "_lanes", None) is not None:
             # On a CPU every call of the blocks and frozen programs holds one member's lanes,
             # so a frozen request of the polish runs the calls of the members still in it only;
