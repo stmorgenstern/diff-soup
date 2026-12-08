@@ -216,16 +216,18 @@ def test_inequality_rows_end_the_joint_fit_at_the_interior_point_solution():
 _TOY_H = np.array([[2.0, -0.9, -0.9], [-0.9, 1.0, 0.0], [-0.9, 0.0, 1.0]])
 
 
-def _linear_toy(name, m, coupling=0.9, rate_bounds=None):
-    """Two owners whose lanes observe rate * a(t) + source * b(t) exactly, a and b orthonormal
-    under the likelihood up to the coupling -0.9 (or -coupling), so the cost is the closed form
-    above (with the coupling in place of 0.9)."""
+def _linear_toy(name, m, coupling=0.9, rate_bounds=None, boxes=None):
+    """Two owners (or one per entry of ``m`` after the first) whose lanes observe rate * a(t) +
+    source * b(t) exactly, a and b orthonormal under the likelihood up to the coupling -0.9 (or
+    -coupling), so the cost is the closed form above (with the coupling in place of 0.9).
+    ``boxes`` maps a member to its box of the source (``Study(bounds=...)``)."""
     import jax.numpy as jnp
 
     from diff_soup.domains import cartesian_grid_1d
     from tests.support.inference import TIMES, solver
 
     scale, rest = 0.02, np.sqrt((1.0 - coupling) * (1.0 + coupling))
+    owners = ("cell-a", "cell-b", "cell-c")[: len(m) - 1]
 
     def a(t):
         return scale / jnp.sqrt(5.0) * jnp.ones_like(t)
@@ -258,13 +260,15 @@ def _linear_toy(name, m, coupling=0.9, rate_bounds=None):
             ),
             id=owner,
         )
-        for i, owner in enumerate(("cell-a", "cell-b"))
+        for i, owner in enumerate(owners)
     )
     parameters = ds.ParameterSet(shared=(rate,), varying={"cell": (source,)})
-    clusters = {"cell": ("cell-a", "cell-b")}
-    return ds.lower(
-        inf.Study(experiments, parameters=parameters, clusters=clusters, independent=True)
+    clusters = {"cell": owners}
+    study = inf.Study(
+        experiments, parameters=parameters, clusters=clusters, independent=True,
+        bounds=None if boxes is None else {source: boxes},
     )
+    return ds.lower(study)
 
 
 @pytest.mark.parametrize("nested_at", [None, "cell"])
@@ -1089,6 +1093,61 @@ def test_a_box_side_crossed_under_a_held_row_is_held_while_the_other_values_take
     np.testing.assert_allclose(records.steps[0][0].params, expected, rtol=0.0, atol=1e-10)
 
 
+@pytest.mark.parametrize("steps", [0, 1])
+def test_a_replicate_step_under_an_equality_row_holds_the_box_side_it_crosses(steps):
+    """The box-and-equality toy with a third owner, bootstrapped from near the start of the test
+    above: each replicate's one-step estimate (steps=0) and its first accepted step (steps=1)
+    hold the rate at its lower bound and cell-a's source on its row, and take the other sources to
+    their minima under them, which no weight moves, instead of shortening the whole step to about
+    1/65 at the rate's bound."""
+    from diff_soup.optimization.inference.statistics import LinearConstraint
+
+    m = np.array([2.0, 2.0, 1.1, 0.6])
+    row = LinearConstraint({"source@cell-a": 1.0}, rhs=1.0)
+    toy = _linear_toy(f"replicate_box_toy_{steps}", m, rate_bounds=(1.99, None))
+    near = small_fit(
+        toy.with_start(np.array([2.0, 1.0, 2.1, 1.6])),
+        inf.TrustRegion(max_steps=1, radius_init=1e-6, constraints=(row,)),
+    )
+    boot = inf.bootstrap(
+        toy, near, replicates=3, key=jax.random.key(5), steps=steps,
+        solver=inf.TrustRegion(radius_init=100.0, constraints=(row,)), require_converged=False,
+    )
+    if steps:
+        # The step reaches the minimum under the held rows, where the next attempt's test ends.
+        assert list(boot.outcomes.status[:3]) == ["converged"] * 3
+        points = np.asarray(boot.outcomes.points)[:3]
+    else:
+        points = np.asarray(boot.one_step.estimates)
+    # Under rate = 1.99 and source_a = 1 held, each other owner's row of H (z - m) vanishes.
+    expected = np.array([1.99, 1.0, m[2] + 0.9 * (1.99 - m[0]), m[3] + 0.9 * (1.99 - m[0])])
+    # measured 4.4e-16 worst difference, both steps (2.07 for cell-b's source, about 1/65 of its
+    # way, when the whole step was shortened), CPU workstation 2026-12-08, leftovers/work/probe1.py
+    np.testing.assert_allclose(points, np.tile(expected, (3, 1)), rtol=0.0, atol=1e-10)
+
+
+@pytest.mark.parametrize("nested_at", [None, "cell"])
+def test_a_members_box_side_beside_an_inequality_row_ends_the_fit_at_the_constrained_minimum(
+    nested_at,
+):
+    """cell-a's row (source_a <= 1) and cell-b's own box (source_b >= 1.5), both binding at the
+    minimum: the joint fit and the nested fit, whose members' polish holds the box's side as a row
+    of the cut level, end at the closed-form minimum with the row and the side held."""
+    m = np.array([2.0, 2.0, 1.1])
+    limits = {"cell-a": jnp.asarray(1.0), "cell-b": jnp.asarray(5.0)}
+    rows = inf.InequalityRows(lambda own, w, d: own[:1] - d, level="cell", data=limits)
+    optimizer = inf.TrustRegion(
+        max_steps=40, radius_init=100.0, inequalities=(rows,), nested_at=nested_at
+    )
+    toy = _linear_toy(f"member_box_toy_{nested_at}", m, boxes={"cell-b": (1.5, None)})
+    fit = small_fit(toy.with_start(np.array([2.0, 0.5, 2.0])), optimizer)
+    # With both sources held the rate's row of H (z - m) vanishes: 2 dr = 0.9 (ds_a + ds_b).
+    expected = np.array([m[0] + 0.45 * (1.0 - m[1] + 1.5 - m[2]), 1.0, 1.5])
+    # measured 4.8e-9 worst difference joint (4 accepted steps, the box's scaling approaching the
+    # side) and 2.2e-16 nested (2), CPU workstation 2026-12-08, leftovers/work/probe2.py
+    np.testing.assert_allclose(fit.params, expected, rtol=0.0, atol=1e-8)
+
+
 def test_rows_on_a_nearly_singular_model_let_the_fit_take_its_gauss_newton_steps():
     """Rows that never bind, on a model whose matrix is nearly singular (coupling 1 - 1e-9), from
     a start 1 along its soft direction: the solve under the rows counts as refined at the
@@ -1250,3 +1309,41 @@ def test_a_blocks_request_takes_the_steps_and_cost_of_a_value_request_and_both_r
     # measured equal to the last bit (552 steps) where d881e7e gave blocks 540 steps and value
     # 541, 2.1e-17 relative apart, workstation CPU 2026-12-08, pytest -k blocks_request_takes
     assert found == [found[0]] * 4
+
+
+class _StopAtAttempt(inf.Callback):
+    def __init__(self, attempt):
+        self.attempt, self.attempts = attempt, 0
+
+    def on_step(self, info):
+        self.attempts += 1
+        if self.attempts == self.attempt:
+            raise inf.StopFit()
+
+
+def test_a_resumed_fit_reports_the_disagreement_of_its_whole_run(tmp_path):
+    """The pulled toy's fit, stopped at its 20th attempt (past the 10 attempts whose disagreement
+    it counts) and resumed from its checkpoint, reports the uninterrupted fit's count and largest
+    size of the disagreement between the two kinds of request, and the two runs warn of it once
+    between them: the resumed run measures the evaluation noise against the run's first cost
+    scale, not its own."""
+    import warnings
+
+    study = _pulled_toy("pulled_resume_toy", np.array([3.0, 2.0, 1.1]))
+    study = study.with_start(np.array([2.0, 0.5, 0.5]))
+    with pytest.warns(RuntimeWarning, match="value request"):
+        whole = small_fit(study, inf.TrustRegion(max_steps=40))
+    warned = []
+    for callbacks in ((_StopAtAttempt(20),), ()):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            part = small_fit(
+                study, inf.TrustRegion(max_steps=40), callbacks=callbacks, checkpoint=tmp_path
+            )
+        warned += [w for w in caught if "value request" in str(w.message)]
+    names = ("pass_disagreement_points", "pass_disagreement_largest")
+    # measured 10 points of 26 attempts, the resumed run 6 when its counts started again, CPU
+    # workstation 2026-12-08, leftovers/work/probe3.py
+    assert part.n_steps == whole.n_steps and whole.info[names[0]] == 10
+    assert {name: part.info[name] for name in names} == {name: whole.info[name] for name in names}
+    assert len(warned) == 1
