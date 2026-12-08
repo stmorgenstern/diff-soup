@@ -2420,7 +2420,21 @@ constexpr double kSingularPivotRoundoffs = 16.0;
 // a badly scaled regular lane shows a tiny pivot (a row scaled by 1e-20 gave a ratio of 1e-20
 // and a wrong finite solution, measured) that a matched factor equilibrates away; above this
 // ratio the batch factor serves the lane.
-double BatchSuspectRatio(cudaDataType_t dtype) { return std::sqrt(UnitRoundoff(dtype)); }
+// DIFF_SOUP_CUDSS_BATCH_SUSPECT (experimental, read once per process) replaces that ratio by its
+// value, for both layouts (the stacked pivot ratio and the uniform status-solve error bound);
+// 0 leaves only zero and non-finite pivots and non-finite status errors suspect. A model whose
+// iteration matrix has pivots spread past the square root of the unit roundoff otherwise runs
+// every lane alone on its rescue.
+double BatchSuspectRatio(cudaDataType_t dtype) {
+    static const double override_ratio = [] {
+        const char* env = std::getenv("DIFF_SOUP_CUDSS_BATCH_SUSPECT");
+        if (env == nullptr || *env == '\0') return -1.0;
+        char* end = nullptr;
+        const double v = std::strtod(env, &end);
+        return (end != env && v >= 0.0) ? v : -1.0;
+    }();
+    return override_ratio >= 0.0 ? override_ratio : std::sqrt(UnitRoundoff(dtype));
+}
 
 // A symmetric indefinite factor whose status solve misses x* by more than this fraction of x*'s
 // largest entry is singular. The error of a backward-stable solve grows like the condition
