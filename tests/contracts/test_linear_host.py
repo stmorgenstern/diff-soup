@@ -224,6 +224,40 @@ def test_a_klu_factorization_inherits_no_pivot_sequence_from_an_earlier_executio
         assert (counts["factorizations"], counts["refactorizations"]) == (1, 1)
 
 
+@pytest.mark.requires_superlu
+def test_a_superlu_factorization_inherits_no_pivot_sequence_from_an_earlier_execution():
+    """As for KLU: a program run again on other values solves to the bits of its first run on
+    those values, through a factor call and through the fill of a shared storage. SuperLU_MT
+    refactors a slot that holds a factorization of the same analysis (refact = YES keeps the
+    column ordering, the elimination tree and the storage of L and U) and chooses the row pivots
+    of every factorization afresh, so the run after `easy` pivots as a first run would."""
+    analysis = analyze(SparseTopology.full(2), backend=SuperLU())
+    rhs = np.asarray([1.0, 3.0])
+    # Partial pivoting takes the diagonal of `easy` and must leave the diagonal of `hard`.
+    easy, hard = np.asarray([1.0, 0.5, 0.5, 1.0]), np.asarray([1e-6, 1.0, 1.0, 1.0])
+
+    def programs(ctx):
+        def filled(v):
+            return solve(refactor(empty_factor(analysis, ctx=ctx, storage="pivots"), v, True), rhs)
+
+        return (
+            jax.jit(lambda v: solve(factor(analysis, v, ctx=ctx), rhs)[0]),
+            jax.jit(lambda v: filled(v)[0]),
+        )
+
+    with SolveContext() as ctx:
+        first = [np.asarray(run(hard)) for run in programs(ctx)]
+    with SolveContext() as ctx:
+        for run, alone in zip(programs(ctx), first):
+            run(easy)
+            again = []
+            counts = _delta(SuperLU(), lambda run=run: again.append(run(hard)) or again[0])
+            # 2.000002000002 both, d881e7e and 229cf5a alike, and 0.0 over five pairs of random
+            # 8 x 8 matrices; workstation CPU 2026-12-08, leftovers/work/probe7.py, probe7b.py
+            np.testing.assert_array_equal(np.asarray(again[0]), alone)
+            assert (counts["factorizations"], counts["refactorizations"]) == (0, 1)
+
+
 @pytest.mark.parametrize("name", HOSTS)
 def test_the_order_word_makes_a_refactor_wait_for_the_solve_before_it(name):
     """In factor, solve, in-place refactor, solve, the refactor's order operand is the order

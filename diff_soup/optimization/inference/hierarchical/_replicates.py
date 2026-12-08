@@ -27,6 +27,7 @@ lane that fails or host work that raises ends or redirects that member only.
 from __future__ import annotations
 
 import dataclasses
+import functools
 import time
 from collections.abc import Callable, Mapping, Sequence
 from numbers import Integral, Real
@@ -40,7 +41,9 @@ from numpy.typing import DTypeLike
 
 from diff_soup.optimization.inference.fitting.scales import XScale
 from diff_soup.optimization.inference.hierarchical import _bounds as box
+from diff_soup.optimization.inference.hierarchical import _inequality as inequality
 from diff_soup.optimization.inference.hierarchical import _level_elimination as elimination
+from diff_soup.optimization.inference.hierarchical._joint_fit import _rows_solve
 from diff_soup.optimization.inference.hierarchical._lane_route import _LABEL, _LaneRoute
 from diff_soup.optimization.inference.hierarchical._level_solve import _split
 from diff_soup.optimization.inference.hierarchical._level_system import LevelSystem, _offsets
@@ -50,6 +53,7 @@ from diff_soup.optimization.inference.hierarchical._population import (
     _held_from,
     _NotFinite,
 )
+from diff_soup.optimization.inference.hierarchical._step_program import StepSettings, as_host
 from diff_soup.optimization.inference.hierarchical._trust_step import (
     _bounded_gradient,
     _choose,
@@ -143,6 +147,7 @@ def one_step(
     x_scale: XScale,
     bounds: tuple[ArrayLike, ArrayLike] | None,
     fixed: ArrayLike | Sequence[Integral],
+    rows: inequality.RowSet | None = None,
 ) -> OneStep:
     """The step a trust-region fit takes from ``point`` when its radius does not cut the full step.
 
@@ -155,7 +160,10 @@ def one_step(
     of the step shortened to stay inside the box, the step reflected at the
     sides it crosses and the Cauchy step, all at the step's own scaled length
     (with equality rows the shortened step alone), and the point is kept
-    strictly inside the box.
+    strictly inside the box. With ``rows``, the box's sides as rows
+    (``held_box``: bounds and equality rows), the step is the joint fit's under
+    them (``held_step``) at no radius: a side it would cross is held and the
+    other coordinates take their full step, whose scaled length is the length.
 
     Args:
         system: The level system at ``point``.
@@ -164,6 +172,7 @@ def one_step(
             ``JacScale`` or ``ConstantScale``).
         bounds: ``(lower, upper)`` or ``None``.
         fixed: The fixed coordinates.
+        rows: ``held_box``'s rows of the study, or ``None``.
 
     Returns:
         The [OneStep][diff_soup.optimization.inference.hierarchical._replicates.OneStep].
@@ -171,6 +180,7 @@ def one_step(
     Raises:
         ArithmeticError: If the system's gradient or diagonal, or the solve at
             zero damping, is not finite.
+        ValueError: If the step under ``rows`` has no finite solve.
     """
     x = np.asarray(point)
     gradient, diagonal = elimination.level_vectors(system)
@@ -192,6 +202,13 @@ def one_step(
     length = float(np.linalg.norm(zero))
     if bounds is None:
         return OneStep(x + step, length)
+    if rows is not None:
+        _, trial = held_step(
+            rows, system, x, gradient, coordinates, np.inf, fixed=fixed, bounds=bounds
+        )
+        if bool(trial.failed):
+            raise ValueError(_UNBRACKETED)
+        return OneStep(np.asarray(trial.point), float(trial.scaled_norm))
     chosen, _, _ = _choose(
         system,
         x,
@@ -203,6 +220,97 @@ def one_step(
         equality=int(system.constraint_matrix.shape[0]) > 0,
     )
     return OneStep(box.make_strictly_feasible(x + chosen, bounds[0], bounds[1], rstep=0), length)
+
+
+# The joint fit's words for a step whose solve failed (``_JointFit.run``).
+_UNBRACKETED = (
+    "TrustRegion could not bracket a finite Gauss-Newton trust-region step (or the solve under "
+    "its inequality rows did not refine to rounding); improve parameter scaling."
+)
+
+
+def held_box(route: Any) -> inequality.RowSet | None:
+    """The box's finite sides as rows of the joint fit's active-set method, or ``None``.
+
+    A step that holds equality rows meets the box as the joint fit's step does
+    (``_JointFit``, ``RowSet._box_rows``): a side the step would cross is held
+    at its boundary and the step is solved again on the other coordinates
+    under the held rows, instead of shortening the whole step to where one
+    coordinate meets its side (``_trust_step._choose``). ``None`` without
+    bounds or without equality rows, where ``_choose`` keeps the box. The set
+    is the joint fit's for the same study and box (``inequality.row_set``).
+    """
+    base = getattr(route, "_base", route)
+    if base.bounds is None or not int(np.shape(base.constraint_matrix)[0]):
+        return None
+    rows = inequality.row_set((), base, None, bounds=base.bounds)
+    return rows if rows.count else None
+
+
+def _held_settings(fixed: ArrayLike, dtype: DTypeLike) -> StepSettings:
+    """The ``StepSettings`` of ``held_step``: ``_rows_solve`` reads ``fixed``, ``eps`` and ``tiny`` only."""
+    return StepSettings(
+        fixed=tuple(int(index) for index in np.asarray(fixed, dtype=np.int64)),
+        grad_test=False,
+        equality=True,
+        stationarity_tol=None,
+        cost_tol=0.0,
+        cost_atol=0.0,
+        step_tol=0.0,
+        eta=0.0,
+        radius_max=float("inf"),
+        relaxed=False,
+        noise_limit=None,
+        max_invalid=0,
+        target_steps=None,
+        max_evaluations=None,
+        eps=float(np.finfo(np.dtype(dtype)).eps),
+        tiny=float(np.finfo(float).tiny),
+    )
+
+
+def _held_attempt(rows, system, gradient, coordinates, radius, point, bounds, *, settings):
+    """``_rows_solve``'s solve at zero damping and its trial, in one program."""
+    zero, make = _rows_solve(rows, system, gradient, coordinates, radius, point, settings, bounds)
+    return zero, make()
+
+
+def held_step(
+    rows: inequality.RowSet,
+    system: LevelSystem,
+    point: np.ndarray,
+    gradient: np.ndarray,
+    coordinates: box.Scaling,
+    radius: float,
+    *,
+    fixed: ArrayLike,
+    bounds: tuple[ArrayLike, ArrayLike],
+) -> tuple:
+    """The joint fit's step from ``point`` at ``radius`` under ``rows`` (``held_box``), as host values.
+
+    One compiled program, kept on the rows. Returns ``(zero, trial)``: the
+    solve at zero damping under the sides its full step would cross
+    (``zero.z`` and ``zero.decrease``, ``nan`` when the set does not settle),
+    and the trial (``point``, ``scaled_norm``, ``predicted``, ``solves`` and
+    ``failed``, the search found no finite step).
+    """
+    point = np.asarray(point)
+    settings = _held_settings(fixed, point.dtype)
+    program = rows.program(
+        "held_step",
+        lambda: jax.jit(functools.partial(_held_attempt, rows), static_argnames=("settings",)),
+    )
+    return as_host(
+        program(
+            system,
+            np.asarray(gradient),
+            coordinates,
+            np.asarray(radius, dtype=np.float64),
+            point,
+            tuple(np.asarray(side) for side in bounds),
+            settings=settings,
+        )
+    )
 
 
 def _kept(system: LevelSystem) -> np.ndarray:
@@ -391,6 +499,7 @@ class FitProducts:
         self.results = results
         self._x_scale = x_scale
         self._fixed = np.asarray(base.fixed, dtype=np.int64)
+        self._rows = held_box(route)
         shared = int(route.tables.widths[0])
         self.system = route.system(results, x, member=0, weights=ones)
         gradient, diagonal = elimination.level_vectors(self.system)
@@ -494,7 +603,12 @@ class FitProducts:
     def _one_step(self, system: LevelSystem) -> OneStep:
         """The one-step from the fit's point under ``system``."""
         return one_step(
-            system, self.point, x_scale=self._x_scale, bounds=self.route.bounds, fixed=self._fixed
+            system,
+            self.point,
+            x_scale=self._x_scale,
+            bounds=self.route.bounds,
+            fixed=self._fixed,
+            rows=self._rows,
         )
 
     def _inverse_times(self, vector: ArrayLike) -> np.ndarray:
@@ -601,6 +715,8 @@ class _Settings(NamedTuple):
     noise_limit: float | None
     steps: int | None
     max_attempts: int
+    # The box's sides as rows for steps under equality rows (``held_box``), or None.
+    rows: inequality.RowSet | None = None
 
 
 def inherited_noise(fit: Any) -> list:
@@ -757,15 +873,29 @@ class _Member:
             if not rows and stop_gradient <= self.grad_threshold:
                 self.end(s, "gradient_tolerance")
                 return False
-        zero = elimination.solve_scaled(system, coordinates.scale, 0.0, coordinates.addition)
-        stationarity = _stationarity(
-            system,
-            gradient,
-            coordinates.scale,
-            zero,
-            cost_scale(self.cost, s.cost_tol, s.cost_atol),
-            coordinates.addition,
-        )
+        if s.rows is None:
+            zero = elimination.solve_scaled(
+                system, coordinates.scale, 0.0, coordinates.addition
+            )
+            stationarity = _stationarity(
+                system,
+                gradient,
+                coordinates.scale,
+                zero,
+                cost_scale(self.cost, s.cost_tol, s.cost_atol),
+                coordinates.addition,
+            )
+        else:
+            # The joint fit's step under equality rows and the box's sides as rows: its
+            # stationarity number reads the full step under the sides that step would cross.
+            zero, held = held_step(
+                s.rows, system, x, gradient, coordinates, self.radius, fixed=s.fixed,
+                bounds=s.bounds,
+            )
+            with np.errstate(all="ignore"):
+                stationarity = float(zero.decrease) / cost_scale(
+                    self.cost, s.cost_tol, s.cost_atol
+                )
         limit = _stationarity_limit(s.stationarity_tol, s.cost_tol, _median(self.noise_changes))
         if stationarity <= limit and self.on_rows():
             self.solves += 1
@@ -786,17 +916,23 @@ class _Member:
             system=None,
             held=None,
         )
-        trial, scaled_norm, predicted, _, solves = _trial_point(
-            system,
-            x,
-            gradient,
-            coordinates,
-            self.radius,
-            first=zero,
-            fixed=s.fixed,
-            bounds=s.bounds,
-            equality=rows > 0,
-        )
+        if s.rows is None:
+            trial, scaled_norm, predicted, _, solves = _trial_point(
+                system,
+                x,
+                gradient,
+                coordinates,
+                self.radius,
+                first=zero,
+                fixed=s.fixed,
+                bounds=s.bounds,
+                equality=rows > 0,
+            )
+        else:
+            if bool(held.failed):
+                raise ValueError(_UNBRACKETED)
+            trial, scaled_norm = np.asarray(held.point), float(held.scaled_norm)
+            predicted, solves = float(held.predicted), int(held.solves)
         self.solves += solves
         valid = _trial_valid(s.view, trial)
         if not valid:
@@ -1198,6 +1334,7 @@ class ReplicateStepper(Lockstep):
             noise_limit=_noise_trial_limit(solver, home),
             steps=None if steps == "refit" else int(steps),
             max_attempts=int(max_attempts),
+            rows=held_box(home),
         )
         self.route = route
         self.home = home

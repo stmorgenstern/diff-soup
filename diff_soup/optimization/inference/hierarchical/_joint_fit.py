@@ -93,6 +93,17 @@ if TYPE_CHECKING:
 # the current point must differ to be reported: a gain ratio on the matrix's cost would then
 # differ by more than a quarter, the ratio below which a trust region commonly shrinks.
 _RATIO_SHIFT = 0.25
+# What the fit has gathered over its run about the two kinds of request, as attributes of
+# ``_JointFit`` and the converter that reads each back from a checkpoint: saved in its state
+# as ``totals.<name>`` and restored at a resume, so that a resumed fit reports the whole run.
+# ``disagreement_counted_at`` is the current point if its disagreement is counted already
+# (empty otherwise), so that a point is not counted again when the fit resumes there.
+_RUN_TOTALS = (
+    ("disagreement_largest", float),
+    ("disagreement_points", int),
+    ("noise_scale", float),
+    ("disagreement_counted_at", lambda value: np.array(value, dtype=np.float64)),
+)
 
 # ---------------------------------------------------------------------------
 # The joint attempt
@@ -292,10 +303,12 @@ class _JointFit:
         self.disagreement_points = 0
         self.matrix_cost, self.disagreement_where = float("nan"), "the start point"
         # The largest cost scale of the fit's current points so far (the start's, as the fit
-        # accepts only decreases): the yardstick of the evaluation noise in cost units, and
-        # whether the current point's disagreement is counted already.
+        # accepts only decreases): the yardstick of the evaluation noise in cost units; the
+        # current point, and whether its disagreement is counted already (at that point).
         self.noise_scale = 0.0
+        self.base_point = np.zeros((0,))
         self.disagreement_counted = False
+        self.disagreement_counted_at = np.zeros((0,))
 
     def evaluate(self, mode: str, point: np.ndarray, lanes: Iterable[str] | None = None) -> Any:
         """One request at ``point``, every lane (or ``lanes``) at the rung it holds.
@@ -375,7 +388,11 @@ class _JointFit:
         if np.isfinite(relative_to):
             self.noise_scale = max(self.noise_scale, float(relative_to))
         self.matrix_cost, self.disagreement_where = cost, where
-        self.disagreement_counted = False
+        self.base_point = np.array(point, dtype=np.float64, copy=True)
+        # A resumed fit's point was counted before the checkpoint if its count says so.
+        self.disagreement_counted = bool(
+            np.array_equal(self.disagreement_counted_at, self.base_point)
+        )
 
     def report_disagreement(self, predicted: float) -> None:
         """Count, and warn of once, a disagreement that would have misjudged this attempt.
@@ -403,6 +420,7 @@ class _JointFit:
         ):
             return
         self.disagreement_counted = True
+        self.disagreement_counted_at = self.base_point.copy()
         self.disagreement_points += 1
         if self.disagreement_points == 1 and is_primary():
             warnings.warn(
@@ -497,6 +515,9 @@ class _JointFit:
         }
         entries.update(self.nested_entries())
         entries.update({f"work.{key}": value for key, value in self.work.mapping().items()})
+        entries.update(
+            {f"totals.{name}": np.asarray(getattr(self, name)) for name, _ in _RUN_TOTALS}
+        )
         # What the lanes cost so far, and the plan they ran under; never where they ran.
         problem = route.problem
         ledger = getattr(problem, "_ledger", None)
@@ -507,6 +528,13 @@ class _JointFit:
         if value is not None:
             entries["ledger.plan_fingerprint"] = np.asarray(value)
         return MappingProxyType(entries)
+
+    def restore_totals(self, state: Mapping) -> None:
+        """Continue the run's totals (``_RUN_TOTALS``) of the saved state; a state without them keeps the fresh ones."""
+        for name, read in _RUN_TOTALS:
+            key = f"totals.{name}"
+            if key in state:
+                setattr(self, name, read(np.asarray(state[key])))
 
     def nested_entries(self) -> dict:
         """The entries of the state that only the nested mode has (none here)."""
@@ -959,6 +987,7 @@ class _JointFit:
             # there and the predicate passed. Its blocks are evaluated again below.
             x = np.array(state["point"], dtype=dtype)
             work.restore(state)
+            self.restore_totals(state)
             work.resume_blocks += 1
         # grad_tol=None tests no gradient: the stationarity number is the test there.
         tolerances = loop_tolerances(

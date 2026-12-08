@@ -313,3 +313,44 @@ def test_a_lane_whose_reads_are_not_followed_or_empty_has_the_blocks_of_its_twin
     # pytest tests/contracts/test_study_reads.py
     for field in ("cost", "gradient", "normal"):
         _close(getattr(found, field), getattr(expected, field))
+
+
+def _compiled_only_identity():
+    """An identity whose only implementation is its lowering: it runs inside a compiled program,
+    and raises where it is evaluated on its own, as the walk evaluates an operation of constants."""
+    from jax.extend.core import Primitive
+    from jax.interpreters import mlir
+
+    primitive = Primitive("compiled_only_identity")
+    primitive.def_abstract_eval(lambda x: x)
+
+    def eager(x):
+        raise NotImplementedError("compiled_only_identity runs inside a compiled program only")
+
+    primitive.def_impl(eager)
+    mlir.register_lowering(primitive, lambda ctx, x: [x])
+    return primitive
+
+
+_COMPILED_ONLY = _compiled_only_identity()
+
+
+@pytest.mark.parametrize(
+    "observe",
+    [
+        lambda state: state[_OBSERVED_CELL] * _COMPILED_ONLY.bind(jnp.ones(())),
+        lambda state: state[_OBSERVED_CELL]
+        + jnp.take(state, jnp.asarray([_CELLS + 3]), mode="fill", fill_value=0.0)[0],
+    ],
+    ids=("walk_fails", "out_of_bounds"),
+)
+def test_a_lane_whose_observation_the_walk_cannot_follow_has_the_blocks_of_its_twin(observe):
+    """An observation the walk fails on (an operation of constants it cannot evaluate) or that
+    gathers past the state's end finds no entries, so its lane saves the whole state: its cost,
+    ``J^T r`` and ``J^T J`` equal those of its twin, which reads the state through a product."""
+    assert state_reads(observe, jax.ShapeDtypeStruct((_CELLS,), jnp.float64)) is None
+    (found, _), (expected, _) = _blocks(observe), _blocks(lambda state: state @ _UNIT)
+    # measured 0.0 on the cost, J^T r and J^T J, CPU workstation 2026-12-08,
+    # pytest tests/contracts/test_study_reads.py
+    for field in ("cost", "gradient", "normal"):
+        _close(getattr(found, field), getattr(expected, field))
