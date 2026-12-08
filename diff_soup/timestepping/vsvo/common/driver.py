@@ -362,6 +362,16 @@ def run_engine(engine, problem, t0, t1, y0, saveat, cfg: DriverConfig) -> Soluti
             "switch."
         )
     _output_policy = getattr(saveat, "output", None)
+    if (
+        getattr(saveat, "entries", None) is not None
+        and _output_policy is not None
+        and _output_policy.mode == "projected"
+    ):
+        raise ConfigurationError(
+            "SaveAt.entries stores a part of the state, and an output policy in the "
+            "'projected' mode projects every saved sample onto the constraints, which needs "
+            "the whole state; pass one or the other."
+        )
     _epoch_projected_output = bool(
         _output_policy is not None and _output_policy.mode == "projected" and _has_affect
     )

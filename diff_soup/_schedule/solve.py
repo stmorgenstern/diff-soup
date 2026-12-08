@@ -222,6 +222,7 @@ def solve_schedule(
     adjoint: Any = None,
     dt0: Any = None,
     max_steps: Optional[int] = None,
+    entries: Optional[tuple] = None,
 ) -> tuple[Solution, SegmentEnds]:
     """Solve the segments of a schedule one after another and merge their samples.
 
@@ -317,6 +318,9 @@ def solve_schedule(
             when a segment may carry a step, ``None`` passes the first step
             the solver is configured with (its ``dt0`` attribute), or ``0``
             when it names none.
+        entries: The entries of the field unknowns each sample stores, as
+            ``SaveAt(entries=...)``; the merged ``ys`` then has one column per
+            entry. ``None`` stores them all.
 
     Returns:
         ``(solution, ends)``: the merged ``Solution`` and the
@@ -362,6 +366,9 @@ def solve_schedule(
     times = jnp.asarray(times, dtype=dtype)
     samples_count = int(times.shape[0])
     n_u, n_lam = int(view.n_u), int(view.n_lam)
+    if entries is not None:
+        entries = tuple(int(i) for i in entries)
+    n_saved = n_u if entries is None else len(entries)
     idle = _IDLE_FRACTION * (t_end - t0)
     carrying = _may_carry(schedule)
     if carrying:
@@ -405,7 +412,7 @@ def solve_schedule(
                 target=jnp.where(run, target, carry.last_target),
                 **varying,
             ),
-            dict(adjoint=adjoint, max_steps=max_steps, **extra),
+            dict(adjoint=adjoint, max_steps=max_steps, entries=entries, **extra),
         )
         return solution, start, end, stop, run
 
@@ -498,7 +505,7 @@ def solve_schedule(
         last_start=t0 if with_terms else None,
         samples=_Samples(
             ts=jnp.full((samples_count,), jnp.nan, dtype=dtype),
-            ys=jnp.full((samples_count, n_u), jnp.nan, dtype=dtype),
+            ys=jnp.full((samples_count, n_saved), jnp.nan, dtype=dtype),
             lambdas=None if n_lam == 0 else jnp.full((samples_count, n_lam), jnp.nan, dtype=dtype),
             valid=jnp.zeros((samples_count,), dtype=bool),
             epochs=codes(),

@@ -203,13 +203,19 @@ def _endpoint_motion(value):
 
 
 def _segment_solve_impl(problem, solver, span, state, times, theta, control, options):
-    """One unchanged primal solve, with moving-boundary flow derivatives."""
+    """One unchanged primal solve, with moving-boundary flow derivatives.
+
+    ``options`` holds ``pdesolve``'s keywords, and ``entries``, the entries of
+    the state each sample stores (``None`` for all of them).
+    """
+    options = dict(options)
+    entries = options.pop("entries", None)
     solution = pdesolve(
         problem,
         solver,
         span,
         state,
-        saveat=SaveAt(ts=times, ordered=True),
+        saveat=SaveAt(ts=times, ordered=True, entries=entries),
         theta=theta,
         control_state0=control,
         **options,
@@ -241,23 +247,32 @@ def _moving_solve(problem, solver, span, state, times, theta, control, options):
     out = _segment_solve_impl(problem, solver, held, state + shift, times, theta, control, options)
     ok = jnp.asarray(out.ok, dtype=bool)
     terminal = jnp.concatenate([out.terminal.y, out.terminal.lam])
+    entries = options.get("entries")
+    # The columns of a full state (field unknowns then globals) that a sample row stores.
+    if entries is None:
+        stored = np.arange(terminal.shape[0])
+    else:
+        stored = np.concatenate([np.asarray(entries), np.arange(n_u, terminal.shape[0])])
+    n_saved = n_u if entries is None else len(entries)
 
     def rows(values):
-        """The samples as full states, the field unknowns then the globals."""
+        """The samples as stored rows, the field unknowns kept then the globals."""
         return values if out.lambdas is None else jnp.concatenate([values, out.lambdas], axis=1)
 
     # The flow carries the consistent state at the held start to the moved start
     # by minus the start's own shift, to the shift's order.
     at_start = (times == held[0])[:, None]
-    samples = rows(out.ys) - jnp.where(at_start, back[None, :], 0.0)
+    samples = rows(out.ys) - jnp.where(at_start, back[stored][None, :], 0.0)
     # SaveAt clips a query to the span, which halves a query-time tangent at
     # the end; the sample at the end is the terminal state, moved by its own time.
     at_end = ((times == held[1]) & ok)[:, None]
     query = _endpoint_motion(times)
-    to_query = jax.vmap(lambda step: _moved(view, solver, held[1], step, terminal, theta, control))
+    to_query = jax.vmap(
+        lambda step: _moved(view, solver, held[1], step, terminal, theta, control)[stored]
+    )
     at_end_rows = (
         jax.lax.stop_gradient(samples)
-        + (terminal - jax.lax.stop_gradient(terminal))[None, :]
+        + (terminal - jax.lax.stop_gradient(terminal))[stored][None, :]
         + to_query(query)
     )
     samples = jnp.where(at_end, at_end_rows, samples)
@@ -267,7 +282,7 @@ def _moving_solve(problem, solver, span, state, times, theta, control, options):
         lambda s: (s.ys, s.terminal.y, s.terminal.lam, s.terminal.t, s.stats.t_reached),
         out,
         (
-            samples[:, :n_u],
+            samples[:, :n_saved],
             terminal[:n_u],
             terminal[n_u:],
             out.terminal.t + jnp.where(ok, end, 0.0),
@@ -275,7 +290,7 @@ def _moving_solve(problem, solver, span, state, times, theta, control, options):
         ),
     )
     if out.lambdas is not None:
-        out = eqx.tree_at(lambda s: s.lambdas, out, samples[:, n_u:])
+        out = eqx.tree_at(lambda s: s.lambdas, out, samples[:, n_saved:])
     return out
 
 

@@ -551,6 +551,8 @@ _OBSERVED, _OBSERVED_Y0, _RATE = observed_recipe()
 #: Eight states and one global on 24 save times; the named outputs are two scalars.
 _SAVE_TIMES = jnp.linspace(0.05, 1.0, 24)
 _NAMED = ("mean_u", "load_gap")
+#: Two of the eight state entries, saved alone by SaveAt(entries=...).
+_ENTRIES = (5, 1)
 #: Root-finder settings (requested tolerances, not asserted bounds).
 _EVENT_ROOT = {"atol": 1e-12}
 _CHECKPOINTED = ds.JNDF.stock(
@@ -610,7 +612,18 @@ def saved():
         stored = _stored(program((0.0, 1.0), _OBSERVED_Y0, theta=_OBSERVED_THETA))
         return program, stored, program.memory_analysis()
 
-    return {outputs: compiled(outputs) for outputs in (None, _NAMED)}
+    full = {outputs: compiled(outputs) for outputs in (None, _NAMED)}
+    program = ds.compile(
+        _OBSERVED,
+        _CHECKPOINTED,
+        (0.0, 1.0),
+        _OBSERVED_Y0,
+        theta=_OBSERVED_THETA,
+        saveat=ds.SaveAt(ts=_SAVE_TIMES, ordered=True, entries=_ENTRIES),
+    )
+    stored = _stored(program((0.0, 1.0), _OBSERVED_Y0, theta=_OBSERVED_THETA))
+    full[_ENTRIES] = (program, stored, program.memory_analysis())
+    return full
 
 
 def test_named_outputs_equal_the_observed_full_save_in_less_compiled_memory(saved):
@@ -643,6 +656,32 @@ def test_named_outputs_equal_the_observed_full_save_in_less_compiled_memory(save
     # measured 787,320 B (full save) against 785,720 B (named), CPU workstation 2026-10-28,
     # pytest tests/public_api/test_solve_outputs.py::test_named_outputs_equal_the_observed_full_save_in_less_compiled_memory
     assert total(named_memory) < total(full_memory)
+
+
+def test_saved_entries_equal_those_columns_of_the_full_save_with_their_tangent(saved):
+    """``SaveAt(entries=...)`` stores those columns of the state, in that order, equal to the full
+    save and with the same jvp, in smaller compiled outputs; entries that name no distinct entries,
+    or an entry past the state, are refused."""
+    (_, full, full_memory), (_, part, part_memory) = saved[None], saved[_ENTRIES]
+    np.testing.assert_array_equal(part["ys"], full["ys"][:, list(_ENTRIES)])
+    assert part["ys"].shape == (24, 2)
+    assert part_memory.output_size_in_bytes < full_memory.output_size_in_bytes
+
+    def solve(value, entries=None):
+        theta = ds.default_theta(_OBSERVED, {_RATE: value})
+        saveat = ds.SaveAt(ts=_SAVE_TIMES, ordered=True, entries=entries)
+        solution = ds.pdesolve(_OBSERVED, _jndf(), (0.0, 1.0), _OBSERVED_Y0, theta=theta, saveat=saveat)
+        return solution.ys
+
+    one = (jnp.asarray(1.3),), (jnp.asarray(1.0),)
+    _, full_slope = jax.jvp(solve, *one)
+    _, part_slope = jax.jvp(lambda value: solve(value, _ENTRIES), *one)
+    np.testing.assert_array_equal(part_slope, full_slope[:, list(_ENTRIES)])
+    for entries in ((), (1, 1), (-1,)):
+        with pytest.raises(ds.ConfigurationError, match="distinct, non-negative"):
+            ds.SaveAt(ts=_SAVE_TIMES, entries=entries)
+    with pytest.raises(ds.ConfigurationError, match="state has 8 unknowns"):
+        solve(jnp.asarray(1.3), (8,))
 
 
 def _level(time, state, args, **kwargs):

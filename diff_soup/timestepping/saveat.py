@@ -116,6 +116,7 @@ class SaveAt:
         output: A `DenseOutputPolicy` for the algebraic rows of interpolated samples.
         ordered: If `True`, use `ts` as given, strictly increasing and possibly traced, without `t0`, `t1`, or `steps`.
         outputs: Names to store in place of the state, each a declared observation, a declared field, `"state"`, or `"lambdas"`.
+        entries: Indices of the state's unknowns to store in `ys`, in this order, in place of the whole state. Not combined with `outputs`, or with an `output` policy that projects the samples.
     """
 
     t0: bool = False
@@ -131,9 +132,30 @@ class SaveAt:
     output: Optional[DenseOutputPolicy] = None
     ordered: bool = False
     outputs: Optional[Sequence[str]] = None
+    entries: Optional[Sequence[int]] = None
 
     def __post_init__(self) -> None:
-        """Normalize ``outputs`` to a tuple of distinct names."""
+        """Normalize ``outputs`` to a tuple of distinct names and ``entries`` to a tuple of indices."""
+        if self.entries is not None:
+            entries = np.asarray(self.entries)
+            if (
+                entries.ndim != 1
+                or not np.issubdtype(entries.dtype, np.integer)
+                or entries.size == 0
+                or np.unique(entries).size != entries.size
+                or entries.min() < 0
+            ):
+                raise ConfigurationError(
+                    "SaveAt.entries takes a non-empty sequence of distinct, non-negative state "
+                    f"indices; got {self.entries!r}."
+                )
+            if self.outputs is not None:
+                raise ConfigurationError(
+                    "SaveAt.entries stores a part of the state in place of the state; it is not "
+                    "combined with SaveAt.outputs. Name a field in outputs instead, or pass "
+                    "outputs=None."
+                )
+            object.__setattr__(self, "entries", tuple(int(i) for i in entries))
         if self.outputs is None:
             return
         names = self.outputs
@@ -170,6 +192,7 @@ class SaveAt:
                 self.output,
                 self.ordered,
                 self.outputs,
+                self.entries,
             )
         )
 
@@ -193,6 +216,8 @@ class OutputSpec:
         needs_lam: Whether evaluating the output reads the bordered globals.
         start: For a field, the first index of its slice in the state.
         stop: For a field, one past the last index of its slice.
+        entries: For the state, the indices of the unknowns stored, or
+            ``None`` for all of them.
     """
 
     name: str
@@ -201,6 +226,7 @@ class OutputSpec:
     needs_lam: bool = False
     start: int = 0
     stop: int = 0
+    entries: Optional[tuple[int, ...]] = None
 
 
 @dataclass(frozen=True)
@@ -239,14 +265,25 @@ class OutputPlan:
         return any(spec.needs_lam for spec in self.specs if spec.kind == "observable")
 
 
-def default_output_plan(n_u: int, n_lam: int) -> OutputPlan:
-    """The default layout: the full state and the bordered globals."""
+def default_output_plan(n_u: int, n_lam: int, entries: Optional[tuple] = None) -> OutputPlan:
+    """The default layout: the state, or its ``entries`` alone, and the bordered globals."""
+    if entries is not None and max(entries) >= int(n_u):
+        raise ConfigurationError(
+            f"SaveAt.entries names state index {max(entries)}, and the state has {int(n_u)} "
+            "unknowns."
+        )
+    state = (
+        OutputSpec("state", "state", (int(n_u),))
+        if entries is None
+        else OutputSpec("state", "state", (len(entries),), entries=tuple(entries))
+    )
     return OutputPlan(
         specs=(
-            OutputSpec("state", "state", (int(n_u),)),
+            state,
             OutputSpec("lambdas", "lambdas", (int(n_lam),), needs_lam=True),
         ),
-        requested=False,
+        # A part of the state is stored through the named-output path of every adapter.
+        requested=entries is not None,
     )
 
 
@@ -259,7 +296,9 @@ def _declared_fields(source: Any) -> tuple[tuple[str, str, int, int], ...]:
     )
 
 
-def resolve_outputs(outputs: Optional[tuple[str, ...]], problem: Any) -> OutputPlan:
+def resolve_outputs(
+    outputs: Optional[tuple[str, ...]], problem: Any, entries: Optional[tuple] = None
+) -> OutputPlan:
     """Resolve ``SaveAt.outputs`` against a problem into its static output layout.
 
     Each name resolves, in this order, to a declared observation, a declared
@@ -270,6 +309,8 @@ def resolve_outputs(outputs: Optional[tuple[str, ...]], problem: Any) -> OutputP
         outputs: The requested names, or ``None`` for the default layout.
         problem: The problem being solved: a lowered recipe problem, or a
             solver view of one (its ``source`` holds the declarations).
+        entries: ``SaveAt.entries``: with ``outputs=None``, the default layout
+            stores these entries of the state alone.
 
     Returns:
         The output layout.
@@ -281,7 +322,7 @@ def resolve_outputs(outputs: Optional[tuple[str, ...]], problem: Any) -> OutputP
     n_u = int(problem.n_u)
     n_lam = int(getattr(problem, "n_lam", 0) or 0)
     if outputs is None:
-        return default_output_plan(n_u, n_lam)
+        return default_output_plan(n_u, n_lam, entries)
     source = getattr(problem, "source", None) or problem
     observables = {obs.name: obs for obs in (getattr(source, "observables", None) or ())}
     fields = _declared_fields(source)
@@ -356,7 +397,7 @@ def output_emitter(plan: OutputPlan, problem: Any, theta: Any, dtype: Any) -> Ca
             elif spec.kind == "field":
                 value = u[spec.start : spec.stop]
             elif spec.kind == "state":
-                value = u
+                value = u if spec.entries is None else u[np.asarray(spec.entries)]
             else:
                 value = lam
             rows.append(jnp.asarray(value, dtype=dtype).reshape(spec.shape))
@@ -492,8 +533,14 @@ class _SavePlan:
                 "omit subs and name several stored quantities with SaveAt(outputs=(...))."
             )
         requested_outputs = getattr(saveat, "outputs", None) if saveat is not None else None
+        entries = getattr(saveat, "entries", None) if saveat is not None else None
         if problem is not None:
-            output_plan = resolve_outputs(requested_outputs, problem)
+            output_plan = resolve_outputs(requested_outputs, problem, entries)
+        elif entries is not None:
+            raise ConfigurationError(
+                "SaveAt.entries needs the problem to size its output; this solver adapter "
+                "does not support entries. Pass entries=None."
+            )
         elif requested_outputs is not None:
             raise ConfigurationError(
                 "SaveAt.outputs needs the problem to resolve its names against; this "

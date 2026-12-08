@@ -6,17 +6,34 @@ never reads it, an inert placeholder, under ``reads="all"``. The two have the sa
 vector, priors and data, so the lanes' blocks, the fits and the Laplace standard
 deviations agree, while the third lane of the first is differentiated against ``rate``
 alone.
+
+An experiment's observations read entries of its state as well: a lane saves, at each
+sample time, only the entries its observations read (traced by ``engine._reads``) and
+evaluates them from those entries. Its blocks equal those of a twin whose observations
+read every entry, in less compiled memory.
 """
 
 from __future__ import annotations
 
+import jax
+import jax.numpy as jnp
 import numpy as np
 import pytest
 
 import diff_soup as ds
 from diff_soup.optimization import inference as inf
+from diff_soup.optimization.inference.engine._reads import on_reads, state_reads
 from diff_soup.optimization.inference.engine._request import Request
-from tests.support.inference import decay_experiment, decay_recipe, reads_study, small_fit
+from tests.support.inference import (
+    TIMES,
+    decay_experiment,
+    decay_recipe,
+    decay_values,
+    mean_measurement,
+    reads_study,
+    small_fit,
+    solver,
+)
 
 #: measured 5.6e-16 relative on the lanes' blocks, 6.8e-13 on the fitted values, 6.5e-13 on
 #: the cost, 3.9e-12 on the Laplace sd (shared placement), CPU workstation 2026-11-20,
@@ -143,3 +160,156 @@ def test_a_study_refuses_a_handle_no_experiment_reads(models, placement, reads, 
     }
     with pytest.raises(ValueError, match=match):
         _study(tuple(recipes[key] for key in models), placement, reads)
+
+
+_STATES = jax.ShapeDtypeStruct((5, 12), jnp.float64)
+
+
+def _three_entries(states):
+    return states[..., 3] + jnp.sum(states[..., 7:9], axis=-1)
+
+
+def _two_indexed(states):
+    return states[:, jnp.asarray([5, 2])] * 2.0
+
+
+@jax.jit
+def _called(states):
+    return jnp.exp(states[..., 10])
+
+
+@pytest.mark.parametrize(
+    ("observe", "expected"),
+    [
+        (_three_entries, [3, 7, 8]),
+        (_two_indexed, [2, 5]),
+        (lambda states: _called(states) + states[..., 0], [0, 10]),
+        (lambda states: jax.vmap(lambda state: state[4] - state[1])(states), [1, 4]),
+        (lambda states: jnp.zeros(states.shape[:-1]), []),
+        (lambda states: jnp.mean(states, axis=-1), None),
+        (lambda states: states @ jnp.ones((12,)), None),
+        (lambda states: jax.lax.cond(True, lambda s: s[..., 2], lambda s: s[..., 5], states), None),
+        (lambda states: jnp.take(states[jnp.argmax(states[:, 0])], jnp.asarray([7])), None),
+        (lambda states: jax.pure_callback(np.sum, jax.ShapeDtypeStruct((), states.dtype), states[:, 1]), [1]),
+    ],
+    ids=("slices", "gather", "jit", "vmap", "none", "mean", "product", "cond", "traced", "callback"),
+)
+def test_the_state_entries_an_observation_reads_are_found_from_its_trace(observe, expected):
+    """Slices, gathers, calls and vmaps carry entries; any other use, a branch, an index
+    computed from the state or a host callback, reads every entry of the value it takes."""
+    found = state_reads(observe, _STATES)
+    assert (found is None) if expected is None else (found.tolist() == expected)
+
+
+@pytest.mark.parametrize("observe", [_three_entries, _two_indexed], ids=("slices", "gather"))
+def test_an_observation_on_its_saved_entries_equals_it_on_the_states_with_its_tangent(observe):
+    """``on_reads`` on the saved entries gives the observation and its jvp on the states."""
+    rng = np.random.default_rng(0)
+    states, tangent = (jnp.asarray(rng.normal(size=(5, 12))) for _ in range(2))
+    reads = np.asarray([0, 2, 3, 5, 7, 8])
+    value, slope = jax.jvp(observe, (states,), (tangent,))
+    saved = jax.jvp(
+        lambda states: on_reads(observe, states[..., reads], reads, 12), (states,), (tangent,)
+    )
+    np.testing.assert_array_equal(saved[0], value)
+    np.testing.assert_array_equal(saved[1], slope)
+
+
+@pytest.mark.parametrize(
+    "observe",
+    [
+        lambda states: (states[..., 2].astype(jnp.float32) * 3.0).astype(jnp.float64),
+        lambda states: jax.lax.reduce_precision(states[..., 2], 8, 23) * 3.0,
+        lambda states: states[..., 2].astype(jnp.float32),
+        lambda states: states[..., 2].astype(jnp.float64) * 3.0 + states[..., 4],
+    ],
+    ids=("float32_and_back", "reduce_precision", "float32_returned", "same_dtype"),
+)
+def test_an_observation_that_changes_precision_keeps_its_dtype_and_bits_on_its_saved_entries(
+    observe,
+):
+    """A conversion to another precision, and a rounding, act on the saved entries as on the states."""
+    states = jnp.asarray(np.random.default_rng(0).uniform(1.0, 2.0, (5, 7)))
+    reads = state_reads(observe, states)
+    assert reads.tolist() == ([2, 4] if reads.size == 2 else [2])
+    expected = observe(states)
+    found = on_reads(observe, states[..., reads], reads, 7)
+    assert found.dtype == expected.dtype
+    np.testing.assert_array_equal(found, expected)
+
+
+#: Forty cells, one of them observed: a twin reads the same cell as a product with a unit
+#: vector, which reads every entry, so its lane saves the whole state.
+_CELLS, _OBSERVED_CELL = 40, 2
+
+
+_UNIT = jnp.zeros((_CELLS,)).at[_OBSERVED_CELL].set(1.0)
+
+
+def _entry_study(observe):
+    decay = decay_recipe("entries_decay", nodes=_CELLS, source=True)
+    times = np.linspace(0.05, 1.0, 24)
+    experiment = inf.Experiment(
+        model=decay.model,
+        solver=solver(1e-8, 1e-10),
+        t_span=(0.0, 1.0),
+        initial_state=decay.initial_state,
+        measurements=(mean_measurement(decay_values(times), times, observe=observe),),
+        id="entries",
+    )
+    return inf.Study(
+        (experiment,), parameters=ds.ParameterSet(shared=(decay.rate, decay.source))
+    )
+
+
+@pytest.fixture(scope="module")
+def entry_pair():
+    """Per study (saving one entry, saving the state): its blocks and its prepare report."""
+    return _blocks(lambda state: state[_OBSERVED_CELL]), _blocks(lambda state: state @ _UNIT)
+
+
+def _blocks(observe):
+    """The blocks of the study observing ``observe`` near its start, and its prepare report."""
+    lowered = ds.lower(_entry_study(observe), objective=inf.MLE())
+    report = lowered.prepare(modes=("blocks",))
+    point = np.asarray(lowered.x0) + np.linspace(0.01, 0.02, np.size(lowered.x0))
+    return lowered.evaluate(Request(mode="blocks", points=point)), report
+
+
+def test_a_lane_saving_the_entries_it_reads_has_the_blocks_of_one_saving_its_state(entry_pair):
+    """Cost, ``J^T r`` and ``J^T J`` of the lane saving one cell equal its twin's."""
+    (narrow, _), (whole, _) = entry_pair
+    # measured 0.0 on the cost, J^T r and J^T J, CPU workstation 2026-12-08,
+    # pytest tests/contracts/test_study_reads.py
+    for field in ("cost", "gradient", "normal"):
+        _close(getattr(narrow, field), getattr(whole, field))
+
+
+def test_a_lane_saving_the_entries_it_reads_compiles_to_less_device_memory(entry_pair):
+    """The blocks program saving one cell of forty needs less device memory than its twin's."""
+    (_, narrow), (_, whole) = entry_pair
+    (narrow_record,), (whole_record,) = narrow.records, whole.records
+    # measured 110,032 B against 161,488 B, CPU workstation 2026-12-08,
+    # pytest tests/contracts/test_study_reads.py
+    assert narrow_record.device_bytes < whole_record.device_bytes
+
+
+@pytest.mark.parametrize(
+    ("observe", "twin"),
+    [
+        (
+            lambda state: jax.lax.cond(state[0] > -1.0, lambda s: s[2], lambda s: s[3], state),
+            lambda state: state @ _UNIT,
+        ),
+        (lambda state: jnp.zeros(()), lambda state: 0.0 * (state @ _UNIT)),
+    ],
+    ids=("cond", "none"),
+)
+def test_a_lane_whose_reads_are_not_followed_or_empty_has_the_blocks_of_its_twin(observe, twin):
+    """An observation through a branch saves the whole state; one that reads no entry saves one
+    entry. Either lane's cost, ``J^T r`` and ``J^T J`` equal those of its twin saving the state."""
+    (found, _), (expected, _) = _blocks(observe), _blocks(twin)
+    # measured 0.0 on the cost, J^T r and J^T J, CPU workstation 2026-12-08,
+    # pytest tests/contracts/test_study_reads.py
+    for field in ("cost", "gradient", "normal"):
+        _close(getattr(found, field), getattr(expected, field))

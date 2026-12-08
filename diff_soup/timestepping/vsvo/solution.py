@@ -630,8 +630,15 @@ def _write_saveat_rows(buffers, pending, idx, rows, covered, last, any_new):
     return buffers, (jnp.where(any_new, last, pending_slot), pending_rows)
 
 
-def _covered_samples(ts_grid, idx, cursor, hi, t_prev, t_acc, interp_u, emit, interp_lam):
-    """Evaluate the outputs at the query times ``ts_grid[idx]`` inside the step."""
+def _covered_samples(
+    ts_grid, idx, cursor, hi, t_prev, t_acc, interp_u, emit, interp_lam, batch=None
+):
+    """Evaluate the outputs at the query times ``ts_grid[idx]`` inside the step.
+
+    With ``batch``, the times are evaluated ``batch`` at a time, so the
+    interpolated states (and their tangents) in memory at once are those of
+    ``batch`` times, not of all of them; every row is the same.
+    """
     covered = jnp.logical_and(idx >= cursor, idx < hi)
     # Clamp to the step so an out-of-step polynomial extrapolation cannot
     # overflow; out-of-step values are masked away, and their tangents with them.
@@ -642,7 +649,18 @@ def _covered_samples(ts_grid, idx, cursor, hi, t_prev, t_acc, interp_u, emit, in
         lam = None if interp_lam is None else interp_lam(t)
         return tuple(emit(t, u, lam))
 
-    rows = jax.vmap(sample)(tq)
+    if batch is None or int(batch) >= int(tq.shape[0]):
+        rows = jax.vmap(sample)(tq)
+    else:
+        # As lax.map(batch_size=) but with explicit shapes: a row may have no entries
+        # (no bordered unknowns), which a reshape with an inferred axis refuses.
+        count, batch = int(tq.shape[0]), int(batch)
+        chunks = -(-count // batch)
+        padded = jnp.concatenate([tq, jnp.broadcast_to(tq[-1:], (chunks * batch - count,))])
+        rows = jax.lax.map(jax.vmap(sample), jnp.reshape(padded, (chunks, batch)))
+        rows = jax.tree_util.tree_map(
+            lambda row: jnp.reshape(row, (chunks * batch,) + row.shape[2:])[:count], rows
+        )
     return covered, rows
 
 
@@ -775,8 +793,10 @@ def fill_saveat_window(
         """Fill every covered slot of a step that covers more than a window (rare)."""
         buffers_in, pending_in = operand
         every = jnp.arange(n_save, dtype=jnp.int32)
+        # A window at a time: the interpolated states of the whole grid at once would be
+        # (grid) x (unknowns), and as many again per tangent, where the rows are what is kept.
         covered_all, rows_all = _covered_samples(
-            ts_grid, every, cursor, hi, t_prev, t_acc, interp_u, emit, interp_lam
+            ts_grid, every, cursor, hi, t_prev, t_acc, interp_u, emit, interp_lam, batch=window
         )
         covered_all = jnp.logical_and(covered_all, overflow)
         return _write_saveat_rows(

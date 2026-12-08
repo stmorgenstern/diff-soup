@@ -1,22 +1,22 @@
 {
   "budgets": {
     "test_files": 55,
-    "test_functions": 540,
-    "collected_tests": 925,
-    "source_lines": 19509
+    "test_functions": 547,
+    "collected_tests": 946,
+    "source_lines": 19718
   },
   "tier_budgets": {
     "public_api": {
       "files": 22,
-      "functions": 229,
-      "collected": 374,
-      "lines": 7359
+      "functions": 230,
+      "collected": 375,
+      "lines": 7398
     },
     "contracts": {
       "files": 23,
-      "functions": 243,
-      "collected": 463,
-      "lines": 8037
+      "functions": 249,
+      "collected": 483,
+      "lines": 8207
     },
     "performance_contracts": {
       "files": 2,
@@ -230,7 +230,7 @@
     },
     {
       "file": "tests/public_api/test_solve_outputs.py",
-      "feature": "Solve outputs and control: save grids and SaveAt and their evaluation count, terminal buffers, events and affects, controls and schedules, history= continuation"
+      "feature": "Solve outputs and control: save grids and SaveAt and their evaluation count, SaveAt(entries=), terminal buffers, events and affects, controls and schedules, history= continuation"
     },
     {
       "file": "tests/public_api/test_solve_outputs_ad.py",
@@ -418,7 +418,7 @@
     },
     {
       "file": "tests/contracts/test_study_reads.py",
-      "feature": "Studies whose experiments read the handles they declare (Study(reads='declared')): each lane's narrow point, its blocks laid out in its full point, the fits joint and nested and the Laplace sd equal to the study with inert placeholders, the refusals"
+      "feature": "Studies whose experiments read the handles they declare (Study(reads='declared')): each lane's narrow point, its blocks laid out in its full point, the fits joint and nested and the Laplace sd equal to the study with inert placeholders, the refusals; the state entries an observation reads, a lane saving those entries alone with the blocks of one saving its state in less device memory"
     },
     {
       "file": "tests/multi_device/test_study_reads_world.py",

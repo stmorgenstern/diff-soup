@@ -81,10 +81,12 @@ from typing import Any, Optional
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jaxtyping import PyTree
 from numpy.typing import DTypeLike
 
 from diff_soup._schedule import ScheduleArrays, SegmentEnds, solve_schedule
+from diff_soup.optimization.inference.engine._reads import on_reads, state_reads
 from diff_soup.optimization.inference.engine._status import LaneStatus, lane_status
 from diff_soup.timestepping.vsvo.solution import Solution
 
@@ -398,6 +400,68 @@ def _with_links(program: LaneProgram, point: Array, lane: LaneInputs, theta: PyT
     return theta_replace(theta, replaced, caller="Link")
 
 
+def _readouts(program: LaneProgram, lane: LaneInputs) -> list:
+    """Per stream, then per output, ``(read, frame)``: ``read(states, times, theta)`` and its frame.
+
+    An output reads one state at a time; its readout maps it over the frame.
+    """
+    pairs = [(observe, stream.frame) for observe, stream in zip(program.observes, lane.streams)]
+    for observe, frame in zip(program.outputs, lane.outputs):
+
+        def read(states, times, theta, observe=observe):
+            return jax.vmap(lambda state, t: observe(state, t=t, theta=theta))(states, times)
+
+        pairs.append((read, frame))
+    return pairs
+
+
+def _saved_entries(program: LaneProgram, lane: LaneInputs, theta: PyTree, n_u: int, dtype) -> Any:
+    """The entries of the state the lane's streams and outputs read, or ``None`` for all.
+
+    Traced once from the shapes of the samples
+    ([state_reads][diff_soup.optimization.inference.engine._reads.state_reads]);
+    a lane then saves those entries of its state at every sample time, and its
+    derivative in them, in place of the whole state.
+    """
+    arrays, static = eqx.partition(theta, eqx.is_array)
+    found = []
+    for read, frame in _readouts(program, lane):
+        like = jax.ShapeDtypeStruct((int(jnp.shape(frame)[0]), int(n_u)), dtype)
+        entries = state_reads(
+            lambda states, times, arrays, read=read: read(
+                states, times, eqx.combine(arrays, static)
+            ),
+            like,
+            lane.times[frame],
+            arrays,
+        )
+        if entries is None:
+            return None
+        found.append(entries)
+    if not found:
+        return None
+    entries = np.unique(np.concatenate(found))
+    if entries.size == 0:
+        # Observations that read no entry of the state: SaveAt stores at least one.
+        entries = np.zeros((1,), np.int64)
+    return None if entries.size >= int(n_u) else tuple(int(i) for i in entries)
+
+
+def _read(read: Callable, states: Array, times: Array, theta: PyTree, entries: Any, n_u: int):
+    """``read(states, times, theta)``, from the saved ``entries`` of the states when given."""
+    if entries is None:
+        return read(states, times, theta)
+    arrays, static = eqx.partition(theta, eqx.is_array)
+    return on_reads(
+        lambda states, times, arrays: read(states, times, eqx.combine(arrays, static)),
+        states,
+        np.asarray(entries),
+        int(n_u),
+        times,
+        arrays,
+    )
+
+
 def _solve(program: LaneProgram, point: Array, lane: LaneInputs) -> tuple:
     """Solve one lane and return its residual rows and what describes the solve.
 
@@ -431,6 +495,10 @@ def _solve_lane(program: LaneProgram, point: Array, lane: LaneInputs) -> tuple:
     times from the same solution as its streams; an output time the solve did
     not reach, or an output that is not finite, fails the lane.
 
+    The solve saves, at each sample time, only the entries of the state the
+    streams and outputs read (``_saved_entries``), and they are read from
+    those entries alone; where they may read every entry, it saves the state.
+
     Returns ``(rows, outputs, aux)`` with ``rows`` the flat whitened residual
     (per stream its weighted residual or the least-squares rows of its
     likelihood object), zero where a frame is not observed and zero everywhere
@@ -440,6 +508,7 @@ def _solve_lane(program: LaneProgram, point: Array, lane: LaneInputs) -> tuple:
     end time of each segment, or ``None`` for a lane without a schedule.
     """
     from diff_soup.pdesolve import pdesolve
+    from diff_soup.problem.implicit import solver_view
     from diff_soup.timestepping.saveat import SaveAt
 
     if program.link_coordinates:
@@ -452,13 +521,21 @@ def _solve_lane(program: LaneProgram, point: Array, lane: LaneInputs) -> tuple:
     if program.links:
         theta = _with_links(program, point, lane, theta)
     y0 = lane.y0 if program.initial is None else program.initial(theta, lane.y0)
+    try:
+        n_u = int(solver_view(program.problem).n_u)
+    except TypeError:
+        # A problem the implicit solvers do not view saves its whole state.
+        n_u = None
+    entries = (
+        None if n_u is None else _saved_entries(program, lane, theta, n_u, jnp.result_type(y0))
+    )
     if lane.schedule is None:
         solution = pdesolve(
             program.problem,
             program.solver,
             (lane.t0, lane.t1),
             y0,
-            saveat=SaveAt(ts=lane.times, ordered=True),
+            saveat=SaveAt(ts=lane.times, ordered=True, entries=entries),
             theta=theta,
             adjoint=getattr(program.solver, "adjoint", None),
             dt0=lane.dt0,
@@ -476,6 +553,7 @@ def _solve_lane(program: LaneProgram, point: Array, lane: LaneInputs) -> tuple:
             theta=theta,
             adjoint=getattr(program.solver, "adjoint", None),
             dt0=lane.dt0,
+            entries=entries,
         )
         ends = _segment_ends(segments, lane.t0)
     states = solution.ys
@@ -487,7 +565,11 @@ def _solve_lane(program: LaneProgram, point: Array, lane: LaneInputs) -> tuple:
     # a slot are masked below, and a requested one fails the lane. The saved
     # state is the leading block of the initial state when that one also
     # carries the bordered unknowns.
-    initial = jnp.reshape(jnp.asarray(y0, states.dtype), (-1,))[: states[0].size]
+    initial = jnp.reshape(jnp.asarray(y0, states.dtype), (-1,))
+    if entries is None:
+        initial = initial[: states[0].size]
+    else:
+        initial = initial[np.asarray(entries)]
     filled = jnp.where(_frame_mask(valid, states), states, jnp.reshape(initial, states.shape[1:]))
 
     rows = []
@@ -496,7 +578,7 @@ def _solve_lane(program: LaneProgram, point: Array, lane: LaneInputs) -> tuple:
     count = jnp.zeros((), dtype=jnp.int32)
     for observe, stream in zip(program.observes, lane.streams):
         times = lane.times[stream.frame]
-        predicted = observe(filled[stream.frame], times, theta)
+        predicted = _read(observe, filled[stream.frame], times, theta, entries, n_u)
         keep = _frame_mask(stream.keep, predicted)
         if stream.likelihood is None:
             residual = jnp.where(keep, stream.weight * (predicted - stream.target), 0.0)
@@ -518,10 +600,8 @@ def _solve_lane(program: LaneProgram, point: Array, lane: LaneInputs) -> tuple:
     outputs = None
     if program.outputs:
         pieces = []
-        for observe, frame in zip(program.outputs, lane.outputs):
-            values = jax.vmap(lambda state, t, observe=observe: observe(state, t=t, theta=theta))(
-                filled[frame], lane.times[frame]
-            )
+        for read, frame in _readouts(program, lane)[len(program.observes) :]:
+            values = _read(read, filled[frame], lane.times[frame], theta, entries, n_u)
             pieces.append(jnp.reshape(values, (-1,)))
             missing = missing | jnp.any(jnp.logical_not(valid[frame]))
         outputs = jnp.concatenate(pieces)
