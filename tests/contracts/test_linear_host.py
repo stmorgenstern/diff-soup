@@ -149,14 +149,22 @@ def test_each_host_library_recovers_where_its_defaults_fail():
     far beyond the library's default allowance of 50 nnz(A)."""
     analysis = analyze(SparseTopology.full(2), backend=KLU())
     with SolveContext() as ctx:
-        run = jax.jit(lambda v: solve(factor(analysis, v, ctx=ctx), np.asarray([1.0, 2.0]))[0])
-        run(np.asarray([2.0, 1.0, 1.0, 2.0]))
-        counts = _delta(KLU(), lambda: run(np.asarray([4.0, 2.0, 2.0, 4.0])))
+        # One execution: the factor call of a scan keeps its pivot sequence from step to step.
+        run = jax.jit(
+            lambda vs: jax.lax.scan(
+                lambda _, v: (None, solve(factor(analysis, v, ctx=ctx), np.asarray([1.0, 2.0]))[0]),
+                None,
+                vs,
+            )[1]
+        )
+        kept = np.asarray([[2.0, 1.0, 1.0, 2.0], [4.0, 2.0, 2.0, 4.0]])
+        counts = _delta(KLU(), lambda: run(kept))
         assert (counts["refactorizations"], counts["refactor_fallbacks"]) == (1, 0)
         permuted = np.asarray([0.0, 1.0, 1.0, 0.0])
-        counts = _delta(KLU(), lambda: run(permuted))
-        assert (counts["factorizations"], counts["refactor_fallbacks"]) == (1, 1)
-        np.testing.assert_allclose(run(permuted), [2.0, 1.0], **EXACT)
+        xs = []
+        counts = _delta(KLU(), lambda: xs.append(run(np.stack([kept[0], permuted]))) or xs[0])
+        assert (counts["factorizations"], counts["refactor_fallbacks"]) == (2, 1)
+        np.testing.assert_allclose(xs[0][1], [2.0, 1.0], **EXACT)
     n, idx = 1000, np.arange(1000)
     rows = np.concatenate([idx, np.zeros(n - 1, int), idx[1:]])
     cols = np.concatenate([idx, idx[1:], np.zeros(n - 1, int)])
@@ -171,6 +179,49 @@ def test_each_host_library_recovers_where_its_defaults_fail():
     np.add.at(a, (rows, cols), values)
     assert int(report.status) == SolveStatus.SUCCESS
     np.testing.assert_allclose(x, np.linalg.solve(a, b), **EXACT)
+
+
+@pytest.mark.requires_klu
+def test_a_klu_factorization_inherits_no_pivot_sequence_from_an_earlier_execution():
+    """A program run again on other values solves as its first run on those values would: a
+    factor call and the fill of a shared storage pivot afresh in a new execution, where
+    klu_refactor on the sequence the earlier run left gives other last bits. The sequence is
+    still kept through the handle of an in-place refactor, and within one execution."""
+    analysis = analyze(SparseTopology.full(2), backend=KLU())
+    rhs = np.asarray([1.0, 3.0])
+    # Partial pivoting takes the diagonal of `easy` and must leave the diagonal of `hard`.
+    easy, hard = np.asarray([1.0, 0.5, 0.5, 1.0]), np.asarray([1e-6, 1.0, 1.0, 1.0])
+
+    def programs(ctx):
+        def filled(v):
+            return solve(refactor(empty_factor(analysis, ctx=ctx, storage="pivots"), v, True), rhs)
+
+        return (
+            jax.jit(lambda v: solve(factor(analysis, v, ctx=ctx), rhs)[0]),
+            jax.jit(lambda v: filled(v)[0]),
+        )
+
+    with SolveContext() as ctx:
+        first = [np.asarray(run(hard)) for run in programs(ctx)]
+    with SolveContext() as ctx:
+        for run, alone in zip(programs(ctx), first):
+            run(easy)
+            again = []
+            counts = _delta(KLU(), lambda run=run: again.append(run(hard)) or again[0])
+            # d881e7e: 2.000002000013268 against 2.000002000002 (5.6e-12 relative), the run
+            # after `easy` on its pivot sequence; workstation CPU 2026-12-08, this test
+            np.testing.assert_array_equal(np.asarray(again[0]), alone)
+            assert (counts["factorizations"], counts["refactorizations"]) == (1, 0)
+        held = refactor(factor(analysis, easy, ctx=ctx), 2.0 * easy, True)
+        counts = _delta(KLU(), lambda: refactor(held, hard, True).handle)
+        assert (counts["factorizations"], counts["refactorizations"]) == (0, 1)
+        looped = jax.jit(
+            lambda vs: jax.lax.scan(
+                lambda _, v: (None, solve(factor(analysis, v, ctx=ctx), rhs)[0]), None, vs
+            )[1]
+        )
+        counts = _delta(KLU(), lambda: looped(np.stack([easy, hard])))
+        assert (counts["factorizations"], counts["refactorizations"]) == (1, 1)
 
 
 @pytest.mark.parametrize("name", HOSTS)
@@ -328,8 +379,9 @@ def test_native_statistics_count_one_factorization_per_setup_and_release_their_s
 @pytest.mark.parametrize("name", HOSTS)
 def test_each_call_of_a_jitted_factor_keeps_one_slot_however_often_it_runs(name):
     """A jitted factor-and-solve that a program calls three times is lowered once, yet each call
-    keeps a slot of its own and factors once per run, without a rebuild; a call in the body of a
-    scan keeps one slot over all its steps."""
+    keeps a slot of its own and factors once per run, without a rebuild or a new slot (KLU
+    pivots afresh in a new run, SuperLU_MT refactors, which chooses its pivots again); a call
+    in the body of a scan keeps one slot over all its steps."""
     topology = _pattern()
     values = _values(topology, seed=70)
     backend = BACKENDS[name]()
@@ -347,8 +399,13 @@ def test_each_call_of_a_jitted_factor_keeps_one_slot_however_often_it_runs(name)
         loop = _delta(
             backend, jax.jit(lambda: jax.lax.scan(body, 0.0 * _B, jnp.arange(1.0, 5.0))[0])
         )
-    work = [again[key] for key in ("factorizations", "refactorizations", "rebuilds")]
+    work = [
+        again["live_slots"],
+        again["factorizations"] + again["refactorizations"],
+        again["rebuilds"],
+    ]
     assert (first["live_slots"], work, loop["live_slots"]) == (3, [0, 3, 0], 1)
+    assert again["factorizations"] == (3 if name == "klu" else 0)
     for k, x in zip((1.0, 2.0, 3.0), xs):
         np.testing.assert_allclose(x, np.linalg.solve(_matrix(topology, k * values), _B), **EXACT)
 

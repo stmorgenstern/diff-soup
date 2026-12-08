@@ -721,6 +721,80 @@ def test_the_handlers_dispatch_statically_where_a_program_states_its_factor():
         assert _steady(backend, jax.jit(lambda v: shared(v).generation), values)[1]["rebuilds"] == 0
 
 
+def _pivoting_pair():
+    """Two matrices on one tridiagonal pattern: the first is diagonally dominant; the second has
+    a diagonal of 1e-9, so it needs another matching and another pivot order."""
+    pairs = [(i, j) for i in range(N) for j in (i - 1, i, i + 1) if 0 <= j < N]
+    rows, cols = (np.asarray(axis, np.int32) for axis in zip(*pairs))
+    easy = np.where(rows == cols, 4.0, -1.0)
+    hard = np.where(rows == cols, 1e-9, np.where(cols > rows, 1.0, 1.5))
+    return SparseTopology(rows=rows, cols=cols, n_dofs=N), jnp.asarray(easy), jnp.asarray(hard)
+
+
+@cudss_only
+def test_a_factor_in_shared_storage_inherits_nothing_from_an_earlier_execution():
+    """A program that refactors shared storage solves a matrix, after an execution on another
+    matrix, as it solves it in a fresh context: by one full factorization on a new analysis, not
+    by a refactorization on the other execution's matching and pivot order (which left the
+    solution 1.8e-8 from NumPy where the fresh context is at 1.5e-16; 12 GB card, 2026-12-08).
+    The later refactors of one execution still keep its pivot order. A native batch of either
+    layout factors its lanes again in an execution that finds another execution's factors."""
+    backend = CuDSS()
+    topology, easy, hard = _pivoting_pair()
+    analysis = analyze(topology, backend=backend)
+    keys = ("factorizations", "refactorizations", "reanalyses")
+
+    def counted(program, values):
+        before = backend.contract_stats()
+        out = np.asarray(program(values))
+        after = backend.contract_stats()
+        return out, [after[key] - before.get(key, 0) for key in keys]
+
+    def program(ctx):
+        def run(v):
+            return solve(refactor(empty_factor(analysis, ctx=ctx, storage="pivots"), v, True), _B)
+
+        return jax.jit(lambda v: run(v)[0])
+
+    with SolveContext("alone") as ctx:
+        alone, _ = counted(program(ctx), hard)
+    with SolveContext("after another") as ctx:
+        run = program(ctx)
+        counted(run, easy)
+        after, counts = counted(run, hard)
+
+        def step(held, v):
+            held = refactor(held, v, True)
+            return held, solve(held, _B)[0]
+
+        looped = jax.jit(
+            lambda vs: jax.lax.scan(step, empty_factor(analysis, ctx=ctx, storage="loop"), vs)[1]
+        )
+        scales = jnp.stack([easy, 2.0 * easy, 3.0 * easy])
+        counted(looped, scales)
+        xs, loop = counted(looped, scales)
+    np.testing.assert_allclose(alone, np.linalg.solve(_matrix(topology, hard), _B), **EXACT)
+    np.testing.assert_array_equal(after, alone)
+    assert (counts, loop) == ([1, 0, 1], [1, 2, 1])
+    np.testing.assert_allclose(xs[2], np.linalg.solve(_matrix(topology, scales[2]), _B), **EXACT)
+    for layout in ("stacked", "uniform"):
+        batch = analyze(topology, backend=backend, options={"batch_layout": layout})
+        with SolveContext(f"lanes after another {layout}") as ctx:
+
+            def lane(v):
+                held = empty_factor(batch, ctx=ctx, storage="pivots")
+                return solve(refactor(held, v, True), _B)[0]
+
+            run = jax.jit(jax.vmap(lane))
+            first = np.asarray(run(_lanes(hard)))
+            before = backend.contract_stats()["lanes_factored"]
+            again = np.asarray(run(_lanes(hard)))
+            assert backend.contract_stats()["lanes_factored"] - before == 4
+        np.testing.assert_array_equal(again, first)
+        for values, x in zip(_lanes(hard), again):
+            np.testing.assert_allclose(x, np.linalg.solve(_matrix(topology, values), _B), **EXACT)
+
+
 @cudss_only
 def test_a_function_called_twice_in_one_program_solves_each_call_with_its_own_factor():
     """A jitted factor-and-solve called twice in one program is lowered once, yet each of its

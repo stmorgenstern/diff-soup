@@ -1586,7 +1586,13 @@ def lower_refactor(
     them with the values it holds, reads one word per lane (the predicate
     merged with the comparison) and factors the lanes whose values changed;
     a lane that asks for the very values the storage holds keeps its factor,
-    which is the one a factorization would make.
+    which is the one a factorization would make. That holds within one
+    execution of the program. A factor another execution left in the storage
+    is no operand of this one: the first refactor of a lane in an execution
+    factors it in full from the values it keeps, after a new analysis where
+    the factor runs matching, and the later refactors of that execution keep
+    that factorization's pivot order. What a program's solves start from
+    therefore does not depend on what ran before it.
 
     Returns:
         The MLIR values of ``(kept values, context id, slot, generation, status, order)``.

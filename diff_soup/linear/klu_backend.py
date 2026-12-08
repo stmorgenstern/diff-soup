@@ -17,6 +17,14 @@ real factor is solved as one real block of its real and imaginary parts. A
 transposed solve of a complex factor is the plain transpose ``A^T``
 (``klu_z_tsolve`` with ``conj_solve = 0``), never the conjugate transpose.
 
+Pivot sequences: ``klu_refactor`` keeps the pivot sequence of the
+factorization a slot holds, and a solution depends on that sequence in its last
+bits. A call keeps the sequence only where it is an input of the call: through
+the handle of a refactor in place, or from a factorization made earlier in the
+same execution of the program. A factorization left in a slot by another
+execution is replaced by a fresh ``klu_factor`` of the new values, so a program
+run again on the same operands returns the same bits whatever ran before it.
+
 Telemetry: [native_stats][diff_soup.linear.klu_backend.KLUBackend.native_stats]
 reports the process-wide counters of the extension (factorizations,
 refactorizations, rebuilds, solves, failures and live storage), counted when
@@ -345,9 +353,13 @@ class KLUBackend(LinearSolver):
         Each lowered call names a native site on the analysis by a key
         computed from the call (created on its first run). The handler
         keeps one slot per ``(context id, slot token)`` at that site, creating
-        it on first use and refactoring it in place on later runs, so the
+        it on first use and reusing it on later runs, so the
         lanes of a value batch (distinct slot tokens) get one slot each and
-        every context gets its own. Both orientations factor ``A_bc``; a
+        every context gets its own. A later call of the same execution (the
+        body of a loop) refactors the slot in place on the pivot sequence it
+        holds; the first call of a new execution factors afresh, since the
+        sequence an earlier execution left is no operand of this one. Both
+        orientations factor ``A_bc``; a
         solve with orientation ``"AT"`` runs the transposed KLU solve.
         Complex values are factored as ``complex128`` by the complex target.
 
@@ -461,7 +473,8 @@ class KLUBackend(LinearSolver):
         one of the site's slots is refactored in place with ``klu_refactor``
         (a loop carrying the factor keeps one slot and its pivot sequence);
         any other held slot gets the site's slot for it in the handle's
-        context, so other holders of that factor keep it. A false predicate
+        context, so other holders of that factor keep it, and that slot keeps
+        a pivot sequence of the same execution only. A false predicate
         returns the held handle and that slot's status. The call fails when
         the held slot was built for another analysis. An empty handle (slot
         ``-1``) whose predicate holds is factored into the site's own slot,
@@ -472,7 +485,8 @@ class KLUBackend(LinearSolver):
         of another site. A factor that names shared storage (``storage``)
         is refactored in place in that storage's slot, and with a false
         predicate only when the slot holds other values than the ones the
-        factor keeps; an empty handle fills the storage's slot.
+        factor keeps; an empty handle fills the storage's slot, afresh when
+        another execution left the factorization the slot holds.
 
         Returns:
             The MLIR values of ``(kept values, context id, slot, status, order)``.

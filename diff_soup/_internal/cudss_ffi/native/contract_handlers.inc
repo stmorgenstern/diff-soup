@@ -107,6 +107,12 @@
 // solve of an older factor that runs after a later refactor of the storage, transposed or not)
 // leaves the storage holding its matrix, so the storage stops being trusted until the next
 // refactor of it: a later solve of the same execution follows the generation rule too.
+// A factor that another execution (XLA's run id) left in the storage is no input of the next:
+// the first refactor of a lane in an execution factors it afresh from the values it keeps, as
+// the fill of an empty storage would: a full factorization, which inherits no pivot order,
+// after a new analysis where the side runs matching (its matching and scaling come from the
+// values it was analysed with). So a program run twice on the same operands gives one answer
+// (Side::stored_run, BatchSide::stored_runs, RefactorStored).
 // An unfilled storage solves to nan with the status EMPTY, and the first refactor that asks
 // fills it.
 //
@@ -536,6 +542,10 @@ struct Side {
     bool facts_known = false;            // the size facts of the factor were read once
     bool seeded = false;
     int32_t generation = 0;              // factor request the side was built for, 0 for none
+    // The XLA execution (run id) whose shared-storage refactor last factored the side, -1 for
+    // none: a shared-storage refactor of another execution factors the side afresh, so that it
+    // inherits no pivot order (RefactorStored).
+    int64_t stored_run = -1;
     // The status the host has settled; meaningful only while `pending` is false.
     int32_t status = kSingular;
     // The factor's status words on the device (status_kernels.h), set by the kernels queued after
@@ -670,6 +680,9 @@ struct BatchSide {
     std::vector<int32_t> status;    // per lane
     // Per lane: the factor request (generation) the lane's factor was built for, 0 for none.
     std::vector<int32_t> generations;
+    // Per lane: the XLA execution whose shared-storage refactor last factored the lane, -1 for
+    // none (Side::stored_run).
+    std::vector<int64_t> stored_runs;
 
     BatchSide() = default;
     BatchSide(const BatchSide&) = delete;
@@ -3403,6 +3416,7 @@ ffi::Error EnsureBatchSide(Registry& reg, Slot& slot, const ValueFill& fill, cud
     side->by_lane = RunsByLane(a);
     side->status.assign(static_cast<size_t>(lanes), kSingular);
     side->generations.assign(static_cast<size_t>(lanes), 0);
+    side->stored_runs.assign(static_cast<size_t>(lanes), -1);
     side->rescued.assign(static_cast<size_t>(lanes), 0);
     side->factored.assign(static_cast<size_t>(lanes), 0);
     side->rescue.resize(static_cast<size_t>(lanes));
@@ -4623,12 +4637,14 @@ ffi::Error SolveStored(Registry& reg, Slot& slot, const RawValues& raw, const vo
 // Refactor a single side in place from the values its copy holds, by cuDSS's refactorization (a
 // full factorization when the side holds none, or when its settled verdict asks for one: a
 // refactorization that ended singular is factored afresh by the next call that settles it),
-// counting what ran. `result` as FactorSide.
+// counting what ran. `result` as FactorSide. Without `keep_pivots` (the factor is one another
+// execution left in shared storage) the side is factored in full, on its analysis.
 ffi::Error RefactorSideInPlace(Registry& reg, Slot& slot, Side& side, cudaStream_t stream,
-                               const diff_soup_status::VerdictResult* result = nullptr) {
+                               const diff_soup_status::VerdictResult* result = nullptr,
+                               bool keep_pivots = true) {
     bool ran = false;
     bool used_refactorization = false;
-    CONTRACT_TRY(FactorSide(reg, slot, side, ValueFill{}, stream, true, &ran,
+    CONTRACT_TRY(FactorSide(reg, slot, side, ValueFill{}, stream, keep_pivots, &ran,
                             &used_refactorization, false, result));
     if (ran && used_refactorization) {
         ++reg.stats.refactorizations;
@@ -4647,7 +4663,9 @@ ffi::Error RefactorSideInPlace(Registry& reg, Slot& slot, Side& side, cudaStream
 // whose restored values the storage no longer holds) is factored, in place; every other lane
 // keeps its factor and its generation; a lane that does not ask and whose handle is empty stays
 // empty and leaves the storage alone. A side (a lane) that stands for no factor (invalidated) is
-// factored too. `asks` receives one byte per lane (its predicate) and `words` the handle and
+// factored too, and so is one whose factor an execution other than `run` left there: that
+// one in full, since a refactorization would keep the other execution's pivot order. `asks`
+// receives one byte per lane (its predicate) and `words` the handle and
 // status arrays (an empty lane comes back as the empty handle (context, -1, -1), EMPTY); on a
 // single slot whose verdict is pending, `status_source` receives the device word that holds the
 // status (null otherwise).
@@ -4661,7 +4679,8 @@ ffi::Error RefactorSideInPlace(Registry& reg, Slot& slot, Side& side, cudaStream
 // `written` says whether one of those results stands (no numeric phase ran, the lane is not
 // empty and a verdict settled by the call did not change the status; or the refactorization's
 // verdict is pending), in which case the caller writes no result words of its own.
-ffi::Error RefactorStored(Registry& reg, Slot& slot, int32_t context, const RawValues& raw,
+ffi::Error RefactorStored(Registry& reg, Slot& slot, int32_t context, int64_t run,
+                          const RawValues& raw,
                           const RawValues& held_raw, const uint8_t* predicate,
                           const int32_t* held_slot, int64_t lanes, cudaStream_t stream,
                           uint8_t* asks, int32_t* words, const int32_t** status_source,
@@ -4724,8 +4743,14 @@ ffi::Error RefactorStored(Registry& reg, Slot& slot, int32_t context, const RawV
         } else {
             // A lane whose values changed is factored in place; so is one whose settled verdict
             // asks for a full factorization (its values are the ones it keeps).
-            const bool changed = (flags[0] & kLaneChanged) != 0 || side.generation == 0;
+            // A factor another execution left here is factored afresh, in full.
+            const bool inherited = side.stored_run != run;
+            const bool changed =
+                (flags[0] & kLaneChanged) != 0 || side.generation == 0 || inherited;
             if (changed) side.generation = NextGeneration(slot);
+            // Its matching and scaling were another execution's too (a side analysed again
+            // after a singular factorization keeps that analysis): analysed with these values.
+            if (inherited && slot.Matched()) side.retry = kRetryReanalyse;
             const bool factors = changed || side.retry != kRetryNone;
             // A refactorization whose verdict stays pending has its result written by its
             // verdict kernel (the status taken from the verdict it sets).
@@ -4737,10 +4762,11 @@ ffi::Error RefactorStored(Registry& reg, Slot& slot, int32_t context, const RawV
                 late.values[1] = slot.id;
                 late.values[2] = side.generation;
                 late.status_index = 3;
-                CONTRACT_TRY(RefactorSideInPlace(reg, slot, side, stream, &late));
+                CONTRACT_TRY(RefactorSideInPlace(reg, slot, side, stream, &late, !inherited));
             } else if (factors) {
-                CONTRACT_TRY(RefactorSideInPlace(reg, slot, side, stream));
+                CONTRACT_TRY(RefactorSideInPlace(reg, slot, side, stream, nullptr, !inherited));
             }
+            if (factors) side.stored_run = run;
             write(0, slot.id, side.generation, SideStatus(side, status_source));
             // The check kernel's result stands when nothing ran and the status it took (the
             // settled status, or the device word the settle read) is the status now; the verdict
@@ -4758,8 +4784,21 @@ ffi::Error RefactorStored(Registry& reg, Slot& slot, int32_t context, const RawV
         bool any = false;
         for (int64_t l = 0; l < lanes; ++l) {
             if ((flags[l] & kLaneEmpty) != 0) continue;
-            factor[l] = (flags[l] & kLaneChanged) != 0 || side.generations[l] == 0 ? 1 : 0;
+            // A lane whose factor another execution left here is factored afresh, in full.
+            const bool inherited = side.stored_runs[l] != run;
+            factor[l] =
+                (flags[l] & kLaneChanged) != 0 || side.generations[l] == 0 || inherited ? 1 : 0;
             any = any || factor[l] != 0;
+            if (inherited) {
+                // No factorization of the lane for this call to refactor (FactorBatchSide).
+                side.factored[l] = 0;
+                if (side.rescue[l]) {
+                    // The lane's single side (its rescue, or its own side lane by lane).
+                    side.rescue[l]->factored = false;
+                    if (slot.Matched()) side.rescue[l]->retry = kRetryReanalyse;
+                }
+                side.stored_runs[l] = run;
+            }
         }
         if (any) {
             // Only the lanes that are factored anew run a numeric phase (a masked
@@ -5278,7 +5317,7 @@ ffi::Error RefactorStorageCall(const CallState& call, cudaStream_t stream, ffi::
         CONTRACT_TRY(CheckDtype(*slot, get_cuda_data_type<T>()));
         CONTRACT_TRY(CheckDevice(*slot, device));
         CONTRACT_TRY(CheckStorageSpec(*slot, spec));
-        CONTRACT_TRY(RefactorStored(reg, *slot, context, raw, held_raw,
+        CONTRACT_TRY(RefactorStored(reg, *slot, context, run.run_id, raw, held_raw,
                                     reinterpret_cast<const uint8_t*>(predicate.typed_data()),
                                     held_slot.typed_data(), lanes, stream, asks.data(), words,
                                     &sources[0], kept.lane_bytes > 0 ? kept.kept : nullptr,
@@ -5323,6 +5362,14 @@ ffi::Error RefactorStorageCall(const CallState& call, cudaStream_t stream, ffi::
                 CONTRACT_TRY(RefactorBatchSlot(reg, *site, nullptr, &empty, context, contexts, ids,
                                                generations, asks.data(), raw, lanes, true, spec,
                                                device, stream, words, slot));
+            }
+            // The fill is this execution's own factorization: its later refactors keep it.
+            if (!batched && slot->primary != nullptr) {
+                slot->primary->stored_run = run.run_id;
+            } else if (batched && slot->batch_primary != nullptr) {
+                for (size_t l = 0; l < L; ++l) {
+                    if (asks[l]) slot->batch_primary->stored_runs[l] = run.run_id;
+                }
             }
         }
     }

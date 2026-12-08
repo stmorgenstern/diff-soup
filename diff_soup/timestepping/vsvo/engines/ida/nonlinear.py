@@ -1185,12 +1185,18 @@ def ida_corrector_root(
     """
 
     def corrector_at(t, cj, q, theta, control, guess, primal_args):
-        """Run the corrector at the reconstructed predictors (never differentiated).
+        """Run the corrector at the step's predictors (never differentiated).
 
         Every traced solver value (setup-gate memory, error weights, carried
         matrix blocks, precision-rung state) arrives through ``primal_args``
-        so this closure captures only static configuration.
+        so this closure captures only static configuration. The predicted
+        derivative is the step's own ``yppredict``, carried in ``primal_args``,
+        not ``cj * guess + q``: that sum cancels, so it is off by about
+        ``cj * |guess|`` times the rounding unit, and the compiled solve and
+        the same solve under ``jax.jvp`` round it differently, which sets the
+        two on different step sequences.
         """
+        del q
         (
             p_state,
             ewt,
@@ -1205,13 +1211,14 @@ def ida_corrector_root(
             p_cj,
             p_live,
             p_held_current,
+            p_yppredict,
         ) = primal_args
         ctx_p = IDANlsContext(
             t=t,
             theta=theta,
             cj=cj,
             yypredict=guess,
-            yppredict=cj * guess + q,
+            yppredict=p_yppredict,
             ewt=ewt,
             prec_rung=prec_rung,
             rung_changed=rung_changed,
@@ -1260,6 +1267,7 @@ def ida_corrector_root(
         frozen_cj,
         live,
         held_current,
+        ctx.yppredict,
     )
 
     def offering_extractor(aux, t, cj, theta, control, primal_args):

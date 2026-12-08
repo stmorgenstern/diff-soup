@@ -12,7 +12,8 @@
 //     that call writes are keyed at the site by the context id the call
 //     carries at run time. A factor call picks its slot by (context, slot
 //     token), so lanes that carry distinct tokens get one slot each, every
-//     context gets its own, and a repeated execution reuses them. A refactor
+//     context gets its own, and a repeated execution reuses them (the slot and
+//     its storage, not its pivot sequence: see below). A refactor
 //     call picks its slot by (context, the handle it refactors), and
 //     refactors in place when that handle is already one of its own slots,
 //     so a loop that carries a factor keeps one slot. The call number comes
@@ -41,6 +42,17 @@
 // (klu_rcond) and condition estimate (klu_condest) say the kept pivot
 // sequence has become inaccurate, the slot is factored afresh with
 // klu_factor and its partial pivoting.
+//
+// A pivot sequence is kept only where it is an input of the call: a refactor
+// that refactors, in place, the factor its handle names (the handle carries
+// the sequence), or any call on a factorization made earlier in the same
+// execution of the program (XLA's run id). A factorization left in a slot by
+// another execution (an earlier run of the program, or another program on
+// the same shared storage) is freed first and the values are factored with
+// klu_factor. The solution of a system depends on the pivot sequence in its
+// last bits, so without this rule a program run twice on the same operands
+// would give two answers: the second run would start from the sequence the
+// first one ended with.
 //
 // Solves use klu_solve or klu_tsolve on the same factorization, with every
 // right-hand side in one column-major block.
@@ -138,6 +150,9 @@ struct Analysis : slot_registry::HostPattern<int32_t> {
 
 struct Slot : slot_registry::SlotBase<Analysis> {
     klu_numeric* numeric = nullptr;
+    // The XLA execution (run id) that made or last refactored `numeric`: a call of another
+    // execution keeps its pivot sequence only through the handle it refactors (FactorSlot).
+    int64_t numeric_run = -1;
     bool has_values = false;  // `values` holds the operand of the last factor request
     bool complex = false;     // `numeric`, `values` and `csc` hold complex entries
     int32_t status = kSingular;
@@ -239,17 +254,21 @@ bool RefactorAccurate(Slot& slot) {
 
 // Factor `values` (the caller's coordinate entries, interleaved real and imaginary parts when
 // `complex`) into `slot` and set its status. A slot that holds a factorization of the other
-// kind is factored afresh. Caller holds the library mutex. Returns an error only for a KLU
-// failure other than singularity (out of memory, integer overflow).
-ffi::Error FactorSlot(Slot& slot, const double* values, bool complex) {
+// kind is factored afresh, and so is one whose factorization this call may not inherit: the
+// pivot sequence of the held factorization is kept (klu_refactor) only when the call carries
+// it (`carried`: a refactor, in place, of the factor its handle names) or when execution `run`
+// itself made it. Caller holds the library mutex. Returns an error only for a KLU failure
+// other than singularity (out of memory, integer overflow).
+ffi::Error FactorSlot(Slot& slot, const double* values, bool complex, int64_t run, bool carried) {
     Registry& reg = Reg();
     Analysis& a = *slot.analysis;
     const int64_t width = complex ? 2 : 1;
     const int64_t count = width * a.nnz_entries;
-    if (slot.complex != complex) {
+    if (slot.complex != complex || (!carried && slot.numeric_run != run)) {
         slot.FreeNumeric();
         slot.complex = complex;
     }
+    slot.numeric_run = run;
     slot.values.assign(values, values + count);
     slot.has_values = true;
 
@@ -409,7 +428,9 @@ ffi::Error FactorImpl(CallState* call, ffi::RunId run, int32_t device, ffi::Toke
     if (auto err = CheckValues(reg, *slot, values); err.failure()) {
         return err;
     }
-    if (auto err = FactorSlot(*slot, Doubles(values), kComplex<T>); err.failure()) {
+    // A factor call carries no factorization: it keeps a pivot sequence of this execution only.
+    if (auto err = FactorSlot(*slot, Doubles(values), kComplex<T>, run.run_id, false);
+        err.failure()) {
         return err;
     }
     status->typed_data()[0] = slot->status;
@@ -467,7 +488,10 @@ ffi::Error RefactorImpl(CallState* call, ffi::RunId run, ffi::Token, ffi::Buffer
     if (auto err = CheckValues(reg, *slot, values); err.failure()) {
         return err;
     }
-    if (auto err = FactorSlot(*slot, Doubles(values), kComplex<T>); err.failure()) {
+    // In place, the handle carries the factorization and its pivot sequence; the site's own
+    // slot for a factor held elsewhere carries none.
+    if (auto err = FactorSlot(*slot, Doubles(values), kComplex<T>, run.run_id, slot == held);
+        err.failure()) {
         return err;
     }
     status->typed_data()[0] = slot->status;
@@ -528,7 +552,9 @@ ffi::Error ApplyImpl(ffi::RunId run, ffi::Token, ffi::Buffer<T> values,
     const bool trusted = storage != 0 && slot->trusted_run == run.run_id && slot->complex == complex;
     if (!trusted && !SameValues(*slot, Doubles(values), complex)) {
         slot->trusted_run = -1;
-        if (auto err = FactorSlot(*slot, Doubles(values), complex); err.failure()) {
+        // The slot holds another matrix's factorization, which this solve's handle never named.
+        if (auto err = FactorSlot(*slot, Doubles(values), complex, run.run_id, false);
+            err.failure()) {
             return err;
         }
         ++reg.stats.rebuilds;

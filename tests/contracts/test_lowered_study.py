@@ -1176,3 +1176,77 @@ def test_the_gain_ratio_compares_costs_of_requests_without_derivatives_only():
     # against the blocks cost), CPU workstation 2026-12-08, tests/contracts/test_lowered_study.py
     assert fit.n_accepted > 0 and abs(disagreement + 0.75) <= 1e-12
     np.testing.assert_allclose(fit.params, m, rtol=0.0, atol=1e-6)
+
+
+def _stiff_schedule_study():
+    """A stiff relaxation on twelve cells under a schedule of current holds and rests, three
+    shared parameters, solved by JIDA: its first step has a leading coefficient of 2e8."""
+    from diff_soup.domains import cartesian_grid_1d
+
+    n = 12
+    spec = ds.problem("repeat_stiff").domain("line", cartesian_grid_1d(n, 0.0, 1.0, method="fvm"))
+    handles = tuple(spec.param(name, value=v, learnable=True) for name, v in _STIFF.items())
+    for name in ("a", "b"):
+        spec.field(name, mass="differential", scale=1.0, init=lambda x: 0.5 * jnp.ones_like(x))
+    spec.global_var("I_cell", initial=0.0, mass="algebraic")
+    spec.observe.scalar(name="current", fn=lambda q: q["I_cell"])
+    spec.observe.scalar(name="voltage", fn=lambda q: jnp.mean(q.b**3))
+
+    def diffusion(a):
+        padded = jnp.concatenate([a[:1], a, a[-1:]])
+        return (padded[2:] - 2 * a + padded[:-2]) * n**2
+
+    spec.equation(writes="a", reads=("a", "b", "I_cell"))(
+        lambda q: (
+            q.p.D * diffusion(q.a)
+            - q.p.k * (q.a - q.b**3)
+            + q["I_cell"] * jnp.linspace(1.0, 0.0, n)
+        )
+    )
+    spec.equation(writes="b", reads=("a", "b"))(lambda q: q.p.g * (q.a - q.b) - 0.05 * q.b)
+    spec.control.operational(
+        name="terminal", current="current", voltage="voltage", current_unknown="I_cell"
+    )
+    holds = [
+        ds.Segment(current=c, duration=d) for c, d in ((1.0, 3), (0.0, 2), (-1.0, 3), (0.0, 2))
+    ]
+    times = np.linspace(0.5, 10.0, 20)
+    experiment = inf.Experiment(
+        model=spec.build(),
+        solver=ds.JIDA(**_STIFF_SOLVER),
+        t_span=(0.0, 10.0),
+        initial_state=jnp.concatenate([jnp.full((2 * n,), 0.5), jnp.zeros((1,))]),
+        measurements=(
+            inf.Measurement(
+                "voltage",
+                times,
+                0.2 + 0.01 * np.sin(times),
+                observe="voltage",
+                likelihood=inf.Gaussian(sigma=0.01),
+            ),
+        ),
+        schedule=ds.Schedule(holds),
+        id="stiff",
+    )
+    return ds.lower(inf.Study((experiment,), parameters=ds.ParameterSet(shared=handles)))
+
+
+_STIFF = {"D": 0.3, "k": 200.0, "g": 1.5}
+#: The tolerances of the cell 28 fit's tight passes (requested, not asserted bounds).
+_STIFF_SOLVER = {"rtol": 1e-6, "atol": 1e-8, "linear": "dense"}
+
+
+def test_a_blocks_request_takes_the_steps_and_cost_of_a_value_request_and_both_repeat():
+    """The forward slopes stay out of the step control, so at one point a blocks request takes
+    the accepted steps of a value request and gives its cost bit for bit, and a request of
+    either mode made again gives the same."""
+    from diff_soup.optimization.inference import engine
+
+    study = _stiff_schedule_study()
+    study.prepare(modes=("value", "blocks"))
+    point = np.asarray(study.x0, dtype=np.float64)
+    runs = [study.evaluate(engine.Request(mode=m, points=point)) for m in ("blocks", "value") * 2]
+    found = [(float(np.ravel(r.cost)[0]), int(np.ravel(r.work.accepts)[0])) for r in runs]
+    # measured equal to the last bit (552 steps) where d881e7e gave blocks 540 steps and value
+    # 541, 2.1e-17 relative apart, workstation CPU 2026-12-08, pytest -k blocks_request_takes
+    assert found == [found[0]] * 4

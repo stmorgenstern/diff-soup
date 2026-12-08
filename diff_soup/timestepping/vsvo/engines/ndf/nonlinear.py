@@ -939,12 +939,16 @@ def ndf_corrector_root(
     """
 
     def corrector_at(t, cj, q, theta, control, guess, primal_args):
-        """Run the corrector at the reconstructed predictor (never differentiated).
+        """Run the corrector at the step's predictor (never differentiated).
 
         Every traced solver value (gate memory, error weights, carried matrix
         blocks, precision-rung state) arrives through ``primal_args`` so this
-        closure captures only static configuration.
+        closure captures only static configuration. ``phi_dt`` is the step's
+        own, carried in ``primal_args``, not ``q + cj * guess``: that sum
+        cancels, and its rounding differs between a solve and the same solve
+        under ``jax.jvp``, which would set the two on different step sequences.
         """
+        del q
         (
             ewt,
             err_const_k,
@@ -963,13 +967,14 @@ def ndf_corrector_root(
             nstlp_p,
             nstlj_p,
             gdt_prev_p,
+            phi_dt_p,
         ) = primal_args
         ctx_p = NDFNlsContext(
             t=t,
             theta=theta,
             invgdt=cj,
             gdt=gdt,
-            phi_dt=q + cj * guess,
+            phi_dt=phi_dt_p,
             pred_y=guess,
             ewt=ewt,
             err_const_k=err_const_k,
@@ -1024,6 +1029,7 @@ def ndf_corrector_root(
         nstlp,
         nstlj,
         gdt_prev,
+        ctx.phi_dt,
     )
 
     def offering_extractor(aux, t, cj, theta, control, primal_args):
