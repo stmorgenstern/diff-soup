@@ -638,5 +638,9 @@ def solve_schedule(
         first_step=per_segment("first_step"),
         last_step=per_segment("last_step"),
         continued=continued,
+        accepts=per_segment("accepts"),
+        rejects=per_segment("rejects"),
+        newton_iters=per_segment("newton_iters"),
+        newton_failures=per_segment("newton_failures"),
     )
     return solution, ends

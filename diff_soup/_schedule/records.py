@@ -500,6 +500,13 @@ class SegmentEnds(eqx.Module):
             afresh or did not run. Across a switch that changes what the row
             demands, a segment handed the history starts at order one from the
             step it carries.
+        accepts: Accepted steps of each segment's solve, its
+            ``SolverStats.accepts``; ``NaN`` as for ``first_step``.
+        rejects: Rejected step attempts of each segment's solve.
+        newton_iters: Newton iterations of each segment's solve.
+        newton_failures: Corrector failures of each segment's solve.
+            These four say where in a schedule the work of a solve went;
+            ``Solution.stats`` holds their sums.
     """
 
     t_end: Array
@@ -508,3 +515,7 @@ class SegmentEnds(eqx.Module):
     first_step: Array
     last_step: Array
     continued: Array
+    accepts: Array | None = None
+    rejects: Array | None = None
+    newton_iters: Array | None = None
+    newton_failures: Array | None = None
