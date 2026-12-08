@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable, Sequence
 from typing import Any, Optional
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
-from diff_soup.linear._factor import FactorContractError
+from diff_soup.linear._factor import FactorContractError, dirichlet_rows, effective_transpose
 from diff_soup.linear._phased import (
     _VMAP_MODES,
     _backend_label,
@@ -18,6 +20,60 @@ from diff_soup.linear._phased import (
     phased_solve_p,
 )
 from diff_soup.linear._phased_abstract import _lane_handle_shapes
+
+
+# --------------------------------------------------------------------------- #
+# Row and column scaling of native batches (DIFFSOUP_BATCH_SCALING=<sweeps>)
+# --------------------------------------------------------------------------- #
+def _scaling_sweeps(analysis: Any) -> int:
+    """Ruiz sweeps applied to the lanes of a native batch, 0 for none.
+
+    A backend that batches natively without matching (cuDSS batch sides) refuses a lane whose
+    pivots span more than the square root of the unit roundoff and factors it again alone; a
+    badly scaled matrix then runs every lane alone. Scaling ``D_r A D_c`` lane by lane, with
+    ``D_r`` and ``D_c`` from the values (Ruiz equilibration) and the solution scaled back,
+    solves the same system. Read from the environment at trace time (experimental).
+    """
+    if getattr(analysis.backend, "vmap_factors", None) != "native":
+        return 0
+    try:
+        return max(int(os.environ.get("DIFFSOUP_BATCH_SCALING", "0")), 0)
+    except ValueError:
+        return 0
+
+
+def _lane_scales(analysis: Any, values: Any, sweeps: int) -> tuple:
+    """Row and column scales ``(r, c)`` of shape ``(*lanes, n)``; 1 on Dirichlet rows."""
+    topology = analysis.topology
+    rows = np.asarray(topology.rows)
+    cols = np.asarray(topology.cols)
+    n = int(analysis.n)
+    mask, _ = dirichlet_rows(topology)
+    v = jnp.abs(jax.lax.stop_gradient(values))
+    if jnp.iscomplexobj(v):
+        v = v.real
+    if mask is not None:
+        v = jnp.where(jnp.asarray(mask), jnp.zeros((), v.dtype), v)
+    lead = tuple(v.shape[:-1])
+    r = jnp.ones(lead + (n,), v.dtype)
+    c = jnp.ones(lead + (n,), v.dtype)
+    for _ in range(sweeps):
+        w = v * r[..., rows] * c[..., cols]
+        rm = jnp.zeros(lead + (n,), v.dtype).at[..., rows].max(w)
+        cm = jnp.zeros(lead + (n,), v.dtype).at[..., cols].max(w)
+        r = r / jnp.sqrt(jnp.where(rm > 0, rm, jnp.ones((), v.dtype)))
+        c = c / jnp.sqrt(jnp.where(cm > 0, cm, jnp.ones((), v.dtype)))
+    if mask is not None and topology.bc_indices is not None:
+        bc = np.asarray(topology.bc_indices)
+        r = r.at[..., bc].set(1.0)
+        c = c.at[..., bc].set(1.0)
+    return r, c
+
+
+def _scaled(analysis: Any, values: Any, r: Any, c: Any) -> Any:
+    rows = np.asarray(analysis.topology.rows)
+    cols = np.asarray(analysis.topology.cols)
+    return values * (r[..., rows] * c[..., cols]).astype(values.dtype)
 
 
 # --------------------------------------------------------------------------- #
@@ -144,6 +200,10 @@ def _factor_batch(axis_data, args, dims, **params):
             )
         )
     else:
+        sweeps = _scaling_sweeps(analysis)
+        if sweeps:
+            r, c = _lane_scales(analysis, lanes, sweeps)
+            lanes = _scaled(analysis, lanes, r, c)
         outs = _over_lanes(
             analysis,
             "a factorization",
@@ -207,12 +267,25 @@ def _solve_batch(axis_data, args, dims, **params):
     lane_ops += [_to_lanes(leaf, d, size) for leaf, d in zip(handle, handle_dims)]
     lane_ops += [_to_lanes(order, order_dim, size)]
     lane_ops += [_to_lanes(op, d, size) for op, d in zip(rhs_like, rhs_dims)]
+    analysis = params["analysis"]
+    sweeps = _scaling_sweeps(analysis) if params.get("tol") is None else 0
+    if sweeps:
+        r, c = _lane_scales(analysis, lane_ops[0], sweeps)
+        lane_ops[0] = _scaled(analysis, lane_ops[0], r, c)
+        transposed = effective_transpose(params["orientation"], params["transpose"])
+        into, out = (c, r) if transposed else (r, c)
+        b = lane_ops[2 + n_handle]
+        expand = (lambda s: s[:, None, :]) if b.ndim == 3 else (lambda s: s)
+        lane_ops[2 + n_handle] = b * expand(into).astype(b.dtype)
     outs = _over_lanes(
-        params["analysis"],
+        analysis,
         "a solve",
         lane_ops,
         lambda *ops: phased_solve_p.bind(*ops, **params),
     )
+    if sweeps:
+        outs = list(outs)
+        outs[0] = outs[0] * expand(out).astype(outs[0].dtype)
     return outs, [0] * len(outs)
 
 
@@ -243,6 +316,11 @@ def _refactor_batch(axis_data, args, dims, **params):
     if label is not None and _vmap_mode(analysis, "a refactorization", batch) == "sequential":
         lanes = jnp.arange(size, dtype=jnp.int32)
         lane_ops[3:-1] = list(label(tuple(lane_ops[3:-1]), lanes, size))
+    sweeps = 0 if predicate_only else _scaling_sweeps(analysis)
+    if sweeps:
+        values, held = lane_ops[0], lane_ops[1]
+        lane_ops[0] = _scaled(analysis, values, *_lane_scales(analysis, values, sweeps))
+        lane_ops[1] = _scaled(analysis, held, *_lane_scales(analysis, held, sweeps))
     outs = _over_lanes(
         analysis,
         "a refactorization",
@@ -250,6 +328,10 @@ def _refactor_batch(axis_data, args, dims, **params):
         lambda *ops: phased_refactor_p.bind(*ops, **params),
         batch,
     )
+    if sweeps:
+        outs = list(outs)
+        ask = lane_ops[2].reshape(lane_ops[2].shape + (1,) * (values.ndim - lane_ops[2].ndim))
+        outs[0] = jnp.where(ask, values, held)
     return outs, [0] * len(outs)
 
 
