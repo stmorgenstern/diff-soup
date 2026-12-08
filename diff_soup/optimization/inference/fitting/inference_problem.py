@@ -75,6 +75,7 @@ from diff_soup.optimization.inference.fitting._windows_dv import (
 )
 from diff_soup.optimization.inference.fitting.bounds import Bounds
 from diff_soup.optimization.inference.fitting.formulation import (
+    ComputedInitialState,
     FixedInitialState,
     InitialState,
     LearnedInitialState,
@@ -530,6 +531,11 @@ class InferenceProblem:
             y0 = init.y0 if isinstance(init, FixedInitialState) else None
             y0_arr = _resolve_y0(series, y0)
             x0 = np.asarray(seam.x0)
+            if isinstance(init, ComputedInitialState):
+                given = y0_arr
+
+                def decision_to_y0(x):
+                    return init.initial(seam.theta_of(x), given)
 
         schedule = self._schedule_arrays
         residual, plans, union_ts, probe = union_residual_factory(
@@ -567,13 +573,14 @@ class InferenceProblem:
                 if decision_to_theta is None
                 else decision_to_theta(jnp.asarray(x0))
             )
+            start = y0_arr if decision_to_y0 is None else decision_to_y0(jnp.asarray(x0))
             adjoint = getattr(fwd, "adjoint", None)
             if schedule is None:
                 sol = pdesolve(
                     seam.problem,
                     fwd,
                     t_span,
-                    y0_arr,
+                    start,
                     saveat=saveat,
                     theta=theta,
                     adjoint=adjoint,
@@ -585,7 +592,7 @@ class InferenceProblem:
                     seam.problem,
                     fwd,
                     schedule,
-                    y0_arr,
+                    start,
                     t0=t_span[0],
                     t_end=t_span[1],
                     times=jnp.asarray(union_ts),
@@ -625,6 +632,12 @@ class InferenceProblem:
         """Build window residuals (observed-IC or decision-variable mode)."""
         windows = trajectory.windows
         continuity = trajectory.continuity
+        if isinstance(self.initial_state, ComputedInitialState):
+            raise ValueError(
+                "ComputedInitialState sets the start of a solve in one shoot; a fit in windows "
+                "starts each window from its own state. Use SingleShoot, or pass the state "
+                "itself."
+            )
         if windows.is_observed_ic:
             self._build_observed_ic(series, forward, theta_spec, groups, windows)
             return

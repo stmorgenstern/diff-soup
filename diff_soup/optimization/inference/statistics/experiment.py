@@ -588,7 +588,10 @@ class _CompiledExperiment:
             resolve_forward_adjoint,
             union_prediction_factory,
         )
-        from diff_soup.optimization.inference.fitting.formulation import _initial_state_array
+        from diff_soup.optimization.inference.fitting.formulation import (
+            ComputedInitialState,
+            _initial_state_array,
+        )
         from diff_soup.optimization.inference.fitting.inference_problem import _lowered_schedule
         from diff_soup.optimization.inference.fitting.parameter_groups import _resolve_parameters
 
@@ -602,10 +605,19 @@ class _CompiledExperiment:
         seam = build_forward_seam(self.problem, theta_spec)
         solver = resolve_forward_adjoint(self.solver)
         streams = tuple(_PredictionStream(c) for c in self.channels)
+        given = jnp.asarray(_initial_state_array(self.initial_state))
+        start = None
+        if isinstance(self.initial_state, ComputedInitialState):
+            initial = self.initial_state.initial
+
+            def start(x):
+                return initial(seam.theta_of(x), given)
+
         predict, _, _, _ = union_prediction_factory(
             seam,
             streams=streams,
-            y0=jnp.asarray(_initial_state_array(self.initial_state)),
+            y0=given,
+            decision_to_y0=start,
             solver=solver,
             t0=float(self.t_span[0]),
             schedule=_lowered_schedule(self.schedule, self.problem),

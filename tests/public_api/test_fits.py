@@ -15,10 +15,13 @@ import diff_soup as ds
 from diff_soup.domains import cartesian_grid_1d
 from diff_soup.optimization import inference as inf
 from tests.support.inference import (
+    TIMES,
     TRUE_RATE,
     decay_experiment,
     decay_recipe,
     decay_study,
+    decay_values,
+    mean_measurement,
     small_fit,
     solver,
 )
@@ -325,3 +328,49 @@ def test_the_step_budget_of_an_experiments_solve_is_its_solvers_max_steps(schedu
         # measured 1.2e-6 relative (the steps differ after the cut), CPU Mac 2026-11-24,
         # pytest tests/public_api/test_fits.py
         np.testing.assert_allclose(cut.values, raised.values, rtol=1e-5)
+
+
+def _computed_start_experiment(decay, start, *, trajectory=None):
+    """The decay observed from the start ``start``, set by the inert ``source`` parameter."""
+    values = start * decay_values(TIMES)
+    source = decay.source
+    return inf.Experiment(
+        model=decay.model,
+        solver=solver(1e-10, 1e-12),
+        t_span=(0.0, 1.0),
+        initial_state=inf.ComputedInitialState(
+            decay.initial_state, initial=lambda theta, y0: jnp.full_like(y0, theta[source])
+        ),
+        measurements=(mean_measurement(values, weight=1.0),),
+        id="computed start",
+        trajectory=trajectory,
+    )
+
+
+def test_a_computed_initial_state_starts_the_solve_and_carries_its_derivative():
+    """A start computed from a declared parameter the equations never read: the lane starts
+    there (no misfit at the true values), and the gradient of the cost with respect to that
+    parameter matches central differences of the cost; a fit in windows refuses it."""
+    decay = decay_recipe("fits_computed_start", source="inert")
+    study = ds.lower(
+        inf.Study(
+            (_computed_start_experiment(decay, 0.2),),
+            parameters=ds.ParameterSet(shared=(decay.rate, decay.source)),
+        )
+    )
+    study.prepare(modes=("gradient",))
+    h = 1e-5
+    point = np.asarray([0.5, 0.15])
+    steps = [np.zeros(2)] + [sign * h * np.eye(2)[i] for i in range(2) for sign in (1, -1)]
+    result = study.value_and_gradient(np.stack([point + step for step in steps]))
+    central = np.asarray([result.values[1] - result.values[2], result.values[3] - result.values[4]])
+    # measured 8.8e-7 relative for the rate and 2.8e-9 for the start, CPU workstation
+    # 2026-12-07, pytest tests/public_api/test_fits.py
+    np.testing.assert_allclose(result.gradients[0], central / (2 * h), rtol=1e-5)
+    exact = study.value_and_gradient(np.asarray([TRUE_RATE, 0.2]))
+    # measured 2.0e-21, CPU workstation 2026-12-07, pytest tests/public_api/test_fits.py
+    np.testing.assert_allclose(exact.values, 0.0, atol=1e-12)
+    windows = inf.Multishoot(inf.Windows.uniform(2))
+    with pytest.raises(ValueError, match="one shoot"):
+        experiment = _computed_start_experiment(decay, 0.2, trajectory=windows)
+        inf.InferenceProblem(experiment, parameters=decay.rate)

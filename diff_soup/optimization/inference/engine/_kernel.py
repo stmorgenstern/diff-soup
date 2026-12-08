@@ -142,6 +142,9 @@ class LaneProgram:
             point that only its links read: its source's coordinates its model
             does not declare. Their place in the parameter vector is one past
             its end, and they are dropped there.
+        initial: ``initial(theta, y0)``, the starting state of every lane
+            computed from its parameters and its given ``y0``, for lanes of a
+            ``ComputedInitialState``; ``None`` starts each lane from ``y0``.
     """
 
     problem: Any
@@ -155,6 +158,7 @@ class LaneProgram:
     outputs: tuple = ()
     links: tuple = ()
     link_coordinates: int = 0
+    initial: Optional[Callable] = None
 
 
 class StreamInputs(eqx.Module):
@@ -414,7 +418,9 @@ def _solve_lane(program: LaneProgram, point: Array, lane: LaneInputs) -> tuple:
     continues the integrator where the one before it ended (step size, order
     and history of past steps); across a switch that changes what the row
     demands it restarts at order one from the carried step. Every other
-    segment starts afresh from the lane's ``dt0``. The step budget of the
+    segment starts afresh from the lane's ``dt0``. A lane of a program with an
+    ``initial`` starts from ``initial(theta, y0)`` at its parameters, so the
+    derivatives reach its starting state. The step budget of the
     solve, and of each segment, is the solver's ``max_steps`` (10,000 step
     attempts unless the solver sets it); a solve that spends it fails the lane
     with the kind ``max_steps``.
@@ -444,12 +450,13 @@ def _solve_lane(program: LaneProgram, point: Array, lane: LaneInputs) -> tuple:
     theta = eqx.combine(program.unflatten(flat), lane.frozen)
     if program.links:
         theta = _with_links(program, point, lane, theta)
+    y0 = lane.y0 if program.initial is None else program.initial(theta, lane.y0)
     if lane.schedule is None:
         solution = pdesolve(
             program.problem,
             program.solver,
             (lane.t0, lane.t1),
-            lane.y0,
+            y0,
             saveat=SaveAt(ts=lane.times, ordered=True),
             theta=theta,
             adjoint=getattr(program.solver, "adjoint", None),
@@ -461,7 +468,7 @@ def _solve_lane(program: LaneProgram, point: Array, lane: LaneInputs) -> tuple:
             program.problem,
             program.solver,
             lane.schedule,
-            lane.y0,
+            y0,
             t0=lane.t0,
             t_end=lane.t1,
             times=lane.times,
@@ -479,7 +486,7 @@ def _solve_lane(program: LaneProgram, point: Array, lane: LaneInputs) -> tuple:
     # a slot are masked below, and a requested one fails the lane. The saved
     # state is the leading block of the initial state when that one also
     # carries the bordered unknowns.
-    initial = jnp.reshape(jnp.asarray(lane.y0, states.dtype), (-1,))[: states[0].size]
+    initial = jnp.reshape(jnp.asarray(y0, states.dtype), (-1,))[: states[0].size]
     filled = jnp.where(_frame_mask(valid, states), states, jnp.reshape(initial, states.shape[1:]))
 
     rows = []

@@ -13,7 +13,7 @@ the plan uses for it:
 
 | component | covers |
 |---|---|
-| lane kind | how the experiment is fitted: in one shoot, in windows, or with a learned initial state |
+| lane kind | how the experiment is fitted: in one shoot, in windows, or with a learned initial state; and the function of a computed initial state |
 | precision | the model's dtype policy and the dtype of its parameters |
 | layout | the model's ``Layout`` |
 | model content | the model's content key: equations, domains, boundary conditions, scales and the values their closures capture, with layout and precision folded in |
@@ -262,8 +262,12 @@ def _components(child: Any, recorder: _IdentityRecorder, links: Any = None) -> t
     # program; constant targets add none, and leave the component as it was.
     degree = 0 if schedule is None else int(schedule.degree)
     controls = signature.control_bindings
+    # A starting state computed from the parameters is part of the program.
+    initial = getattr(child.initial_state, "initial", None)
     values = {
-        "lane kind": _child_mode(child),
+        "lane kind": _child_mode(child)
+        if initial is None
+        else (_child_mode(child), ("computed initial state", initial)),
         "precision": (view.precision, np.dtype(np.asarray(seam.x0).dtype).str),
         "layout": view.layout,
         "model content": signature.source_key,

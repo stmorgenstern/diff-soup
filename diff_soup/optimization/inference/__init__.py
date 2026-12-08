@@ -22,6 +22,7 @@ from diff_soup.optimization.inference.fitting.callbacks import (
 )
 from diff_soup.optimization.inference.fitting.diagnostics import OptDiagnostics
 from diff_soup.optimization.inference.fitting.formulation import (
+    ComputedInitialState,
     FixedInitialState,
     LearnedInitialState,
     LeastSquares,
@@ -129,6 +130,7 @@ __all__ = [
     "StateBasis",
     "FirstStep",
     "FixedInitialState",
+    "ComputedInitialState",
     "LearnedInitialState",
     "learnables",
     "Bounds",

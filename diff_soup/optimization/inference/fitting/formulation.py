@@ -115,6 +115,37 @@ class FixedInitialState(InitialState):
     time: float = 0.0
 
 
+class ComputedInitialState(FixedInitialState):
+    """An initial state computed from the parameters, so a fitted parameter can set it.
+
+    Pass it as `initial_state=` of an `Experiment`. Each solve starts from `initial(theta, y0)`,
+    where `theta` is the experiment's full parameter tree at the point being evaluated, so the
+    derivatives with respect to the fitted parameters it reads pass through the starting state.
+    A parameter that sets the start must be declared by the model, even when its equations do
+    not read it. A solve in one shoot takes it, in a study's lanes and in an
+    `InferenceProblem`; a fit in windows refuses it.
+
+    Attributes:
+        y0: The state `initial` is given, which also fixes the shape of the starting state.
+        initial: `initial(theta, y0)`, returning the state at the start of the experiment's span
+            with the shape and dtype of `y0`. It is traced, and an experiment that holds another
+            function is solved by another compiled program. A study's fingerprint records it as
+            it records an observation function, so it closes over arrays, numbers, parameter
+            handles and frozen dataclasses only.
+        time: The start time, which the experiment sets to the start of its span.
+    """
+
+    initial: Any = eqx.field(static=True, default=None)
+
+    def __check_init__(self):
+        """Refuse a missing or non-callable `initial`."""
+        if not callable(self.initial):
+            raise TypeError(
+                "ComputedInitialState needs initial=, a function initial(theta, y0) returning "
+                f"the starting state; got {self.initial!r}."
+            )
+
+
 class LearnedInitialState(InitialState):
     """An initial state fitted together with the parameters, starting from `guess`.
 
