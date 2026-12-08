@@ -81,10 +81,12 @@ class RowSet:
     ``r`` of member ``n`` and ``columns[n]`` the member's joint columns at the level.
     """
 
-    def __init__(self, specs: tuple, route: Any, cut: int | None = None):
+    def __init__(self, specs: tuple, route: Any, cut: int | None = None, bounds: Any = None):
         """Place every spec's rows on the route's joint columns and compile their evaluation.
 
-        ``cut`` is the nested mode's cut level (``1 .. D``), or ``None``.
+        ``cut`` is the nested mode's cut level (``1 .. D``), or ``None``. With ``bounds``, the
+        box ``(lower, upper)`` of the joint vector, every finite side of a coordinate at the
+        cut level or above is a row too, after the specs' rows (``_box_rows``).
 
         Raises:
             ConfigurationError: If a spec is not an `InequalityRows`, names a level the
@@ -139,23 +141,95 @@ class RowSet:
                 data = jax.tree.map(
                     lambda *leaves: jnp.stack(leaves), *(keyed[str(member)] for member in members)
                 )
+            count = self._add_members(spec.rows, level, data, count, counts, widths)
+        self.specs = count
+        if bounds is not None:
+            count = self._box_rows(bounds, route, count)
+        self.count = count
+        self.kept: tuple | None = None
+        self.programs: dict = {}
+
+    def _add_members(self, rows_of: Callable, level: int, data: Any, count: int, counts, widths):
+        """Every member of ``level`` gets the rows ``rows_of(own, shared, data)``; the new count."""
+        shared = self.shared
+        members = int(counts[level - 1])
+        offset = shared + sum(
+            int(counts[above - 1]) * int(widths[above]) for above in range(1, level)
+        )
+        width = int(widths[level])
+        columns = offset + np.arange(members * width).reshape(members, width)
+        axes = (0, None, 0 if data is not None else None)
+        program = jax.jit(jax.vmap(_member_rows(rows_of), in_axes=axes))
+        rows = int(np.shape(program(np.zeros(columns.shape), np.zeros((shared,)), data)[0])[1])
+        self.blocks.append((program, columns, data))
+        positions = count + np.arange(members * rows).reshape(members, rows)
+        if level in self.levels:
+            positions = np.concatenate([self.levels[level][0], positions], axis=1)
+        self.levels[level] = (positions, columns)
+        return count + members * rows
+
+    def _box_rows(self, bounds: Any, route: Any, count: int) -> int:
+        """The finite sides of the box as rows ``lower - x <= 0`` and ``x - upper <= 0``; the new count.
+
+        A step that holds an inequality row keeps that row only if the box handling moves it
+        along itself, so the box cannot be met by reflecting the step at a side, or by
+        shortening the whole step to the first side it reaches: the first leaves the held
+        rows, the second gives up every coordinate's movement for one coordinate's side
+        (``_trust_step._choose``). As rows of the same active-set method (``_active_set``) a
+        side the step would cross is held at its boundary and the step is solved again on
+        every other coordinate, under the held rows, within the radius: the step loses what
+        the box and the rows forbid and no more. The rows are linear, so the scale-back and
+        the restoring projection of a curved row never move them.
+
+        The shared coordinates' sides ride among the equality rows; a member's sides at its
+        node, a row of the same shape for every member of the level, the side of an infinite
+        bound or of a fixed coordinate a row of value -1 and no column (never held). Every level
+        has its sides, below the nested mode's cut too: the members' polish reads the rows of
+        the cut level alone (``member_row_set``), and meets the box below it as before.
+        """
+        counts, widths, depth = route.tables.counts, route.tables.widths, len(route.tables.counts)
+        lower, upper = (np.asarray(side, dtype=np.float64) for side in bounds)
+        free = np.ones((self.n,), dtype=bool)
+        free[self.fixed] = False
+        shared = self.shared
+        low = np.flatnonzero(np.isfinite(lower[:shared]) & free[:shared])
+        high = np.flatnonzero(np.isfinite(upper[:shared]) & free[:shared])
+        if low.size or high.size:
+
+            def shared_sides(w, data):
+                return jnp.concatenate([data[0] - w[low], w[high] - data[1]])
+
+            data = (jnp.asarray(lower[low]), jnp.asarray(upper[high]))
+            program = jax.jit(_shared_rows(shared_sides))
+            self.blocks.append((program, None, data))
+            count += int(low.size + high.size)
+        for level in range(1, depth + 1):
+            if not int(widths[level]):
+                continue
             offset = shared + sum(
                 int(counts[above - 1]) * int(widths[above]) for above in range(1, level)
             )
             width = int(widths[level])
-            columns = offset + np.arange(len(members) * width).reshape(len(members), width)
-            axes = (0, None, 0 if data is not None else None)
-            program = jax.jit(jax.vmap(_member_rows(spec.rows), in_axes=axes))
-            rows = int(np.shape(program(np.zeros(columns.shape), np.zeros((shared,)), data)[0])[1])
-            self.blocks.append((program, columns, data))
-            positions = count + np.arange(len(members) * rows).reshape(len(members), rows)
-            if level in self.levels:
-                positions = np.concatenate([self.levels[level][0], positions], axis=1)
-            self.levels[level] = (positions, columns)
-            count += len(members) * rows
-        self.count = count
-        self.kept: tuple | None = None
-        self.programs: dict = {}
+            columns = offset + np.arange(int(counts[level - 1]) * width).reshape(-1, width)
+            # A fixed coordinate never moves: its sides are rows of no column.
+            own_lower = np.where(free[columns], lower[columns], -np.inf)
+            own_upper = np.where(free[columns], upper[columns], np.inf)
+            if not (np.isfinite(own_lower) | np.isfinite(own_upper)).any():
+                continue
+
+            def member_sides(own, w, data):
+                below, above = data
+                low_finite, high_finite = jnp.isfinite(below), jnp.isfinite(above)
+                return jnp.concatenate(
+                    [
+                        jnp.where(low_finite, jnp.where(low_finite, below, 0.0) - own, -1.0),
+                        jnp.where(high_finite, own - jnp.where(high_finite, above, 0.0), -1.0),
+                    ]
+                )
+
+            data = (jnp.asarray(own_lower), jnp.asarray(own_upper))
+            count = self._add_members(member_sides, level, data, count, counts, widths)
+        return count
 
     def program(self, name: Any, make: Callable) -> Any:
         """The compiled program ``name`` that holds these rows, made by ``make()`` at its first use and kept.
@@ -210,22 +284,25 @@ class RowSet:
         return self(x)[0]
 
 
-def row_set(specs: tuple, route: Any, cut: int | None = None) -> RowSet:
-    """``RowSet(specs, route, cut)``, built once per lowered study and kept on its joint view.
+def row_set(specs: tuple, route: Any, cut: int | None = None, bounds: Any = None) -> RowSet:
+    """``RowSet(specs, route, cut, bounds)``, built once per lowered study and kept on its joint view.
 
-    Fits of one study under the same ``InequalityRows`` objects, cut level and fixed
-    coordinates share the set, and with it the compiled programs kept on it
+    Fits of one study under the same ``InequalityRows`` objects, cut level, fixed
+    coordinates and box share the set, and with it the compiled programs kept on it
     (``RowSet.program``); a copy of the view builds its own.
     """
     view = route.view
     store = getattr(view, "__dict__", None)
-    key = (int(route.n), cut, np.asarray(route.fixed, dtype=np.int64).tobytes())
+    box_key = None
+    if bounds is not None:
+        box_key = tuple(np.asarray(side, dtype=np.float64).tobytes() for side in bounds)
+    key = (int(route.n), cut, np.asarray(route.fixed, dtype=np.int64).tobytes(), box_key)
     kept = () if store is None else store.get("_row_sets", ())
     for owner, kept_specs, kept_key, made in kept:
         same = len(kept_specs) == len(specs) and all(a is b for a, b in zip(kept_specs, specs))
         if owner is view and kept_key == key and same:
             return made
-    made = RowSet(specs, route, cut)
+    made = RowSet(specs, route, cut, bounds)
     if store is not None:
         store["_row_sets"] = tuple(kept) + ((view, tuple(specs), key, made),)
     return made

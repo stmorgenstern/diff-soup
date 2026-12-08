@@ -412,6 +412,40 @@ _REFINEMENTS = 8
 _REFINED = 0.75
 
 
+def _magnitudes(system):
+    """``system`` with every block of its matrix and of its members' rows replaced by its magnitude.
+
+    Its products with the magnitudes of a step and of multipliers are the sizes of the terms
+    of the rows' system entry by entry, ``|H| |s|``, ``|C| |s|`` and ``|C^T| |mu|``: what a
+    rounding error of a solve is proportional to.
+    """
+
+    def magnitude(value):
+        return None if value is None else jnp.abs(value)
+
+    rows = system.member_rows
+    if rows is not None:
+        rows = tuple(
+            None
+            if entry is None
+            else entry._replace(
+                coefficients=jnp.abs(entry.coefficients),
+                above=tuple(magnitude(block) for block in entry.above),
+            )
+            for entry in rows
+        )
+    return dataclasses.replace(
+        system,
+        root=jnp.abs(system.root),
+        diagonal=tuple(magnitude(block) for block in system.diagonal),
+        cross=tuple(
+            None if row is None else tuple(magnitude(block) for block in row)
+            for row in system.cross
+        ),
+        member_rows=rows,
+    )
+
+
 def _refined(system, damping, elimination, answer, general):
     """``answer`` refined until the step and multipliers solve the rows' system to rounding.
 
@@ -425,11 +459,20 @@ def _refined(system, damping, elimination, answer, general):
     Returns ``(step, general_multipliers, members, unrefined)``: ``unrefined`` is true
     when the rounds ran out before the residual reached its tolerance, so the
     answer is the lifted block's.
+
+    The terms are measured entry by entry before they are summed (``|H + damping I| |s|``,
+    ``|C| |s|``, ``|C^T| |mu|``, the gradient and the targets), so the tolerance is one on
+    the solve's backward error. A direct solve of an ill-conditioned system leaves a residual
+    of a few eps times ``|H| |s|`` whatever the refinement does, which can be far larger than
+    ``|(H + damping I) s|`` when the step lies along a soft direction of ``H``; measured
+    against the product ``(H + damping I) s`` itself, such a solve would never count as
+    refined.
     """
     depth = system.depth
     dtype = system.root.dtype
     matrix = system.constraint_matrix
     rows = system.member_rows
+    absolute = _magnitudes(system)
     gradient = [system.root_gradient] + list(system.gradient[1:])
     general_active = (
         None if system.constraint_active is None else jnp.asarray(system.constraint_active)
@@ -448,10 +491,16 @@ def _refined(system, damping, elimination, answer, general):
             -(gradient[level] + curvature[level] + spread[level] + pushed[level])
             for level in range(depth + 1)
         ]
+        # The sizes of the terms, entry by entry (the backward error's yardstick).
+        sizes = [jnp.abs(part) for part in parts]
+        size_mu = [None] + [None if entry is None else jnp.abs(entry) for entry in members]
+        size_rows, size_spread = _member_matvec(absolute, sizes, size_mu)
+        size_curvature = _matvec(absolute, sizes, jnp.abs(damping))
+        size_pushed = _split(system, jnp.abs(matrix).T @ jnp.abs(general_mu))
         size = sum(
             jnp.sum(gradient[level] ** 2)
-            + jnp.sum(curvature[level] ** 2)
-            + jnp.sum((spread[level] + pushed[level]) ** 2)
+            + jnp.sum(size_curvature[level] ** 2)
+            + jnp.sum((size_spread[level] + size_pushed[level]) ** 2)
             for level in range(depth + 1)
         )
         member_rest: list = [None] * (depth + 1)
@@ -463,12 +512,13 @@ def _refined(system, damping, elimination, answer, general):
             member_rest[level] = jnp.where(on, rows[level].target - times_step[level], 0.0)
             error = error + jnp.sum(member_rest[level] ** 2)
             size = size + jnp.sum(jnp.where(on, rows[level].target, 0.0) ** 2)
-            size = size + jnp.sum(jnp.where(on, times_step[level], 0.0) ** 2)
+            size = size + jnp.sum(jnp.where(on, size_rows[level], 0.0) ** 2)
         general_rest = general_target - matrix @ step
         if general_active is not None:
             general_rest = jnp.where(general_active, general_rest, 0.0)
         error = error + jnp.sum(general_rest**2)
         size = size + jnp.sum(general_target**2)
+        size = size + jnp.sum((jnp.abs(matrix) @ jnp.abs(step)) ** 2)
         return main, member_rest, general_rest, error, size
 
     def needed(state):

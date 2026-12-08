@@ -271,11 +271,13 @@ class _NestedFit(_JointFit):
     def resolve(
         self, point: np.ndarray, raised: np.ndarray, before: np.ndarray, lane_costs: np.ndarray
     ) -> tuple:
-        """The joint fit's consistency re-solve; at the current point its lane costs are kept."""
+        """The joint fit's consistency re-solve; at the current point the lanes' new costs are kept."""
         replaced, change = super().resolve(point, raised, before, lane_costs)
         current = self.current
         if current is not None and np.array_equal(point, current.point):
-            self.current = current._replace(lane_costs=replaced)
+            kept = np.array(current.lane_costs, dtype=np.float64, copy=True)
+            kept[raised] = replaced[raised]
+            self.current = current._replace(lane_costs=kept)
         return replaced, change
 
     def blocks(self, point: np.ndarray, *, start: bool) -> tuple:

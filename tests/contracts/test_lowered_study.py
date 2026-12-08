@@ -216,25 +216,26 @@ def test_inequality_rows_end_the_joint_fit_at_the_interior_point_solution():
 _TOY_H = np.array([[2.0, -0.9, -0.9], [-0.9, 1.0, 0.0], [-0.9, 0.0, 1.0]])
 
 
-def _linear_toy(name, m):
+def _linear_toy(name, m, coupling=0.9, rate_bounds=None):
     """Two owners whose lanes observe rate * a(t) + source * b(t) exactly, a and b orthonormal
-    under the likelihood up to the coupling -0.9, so the cost is the closed form above."""
+    under the likelihood up to the coupling -0.9 (or -coupling), so the cost is the closed form
+    above (with the coupling in place of 0.9)."""
     import jax.numpy as jnp
 
     from diff_soup.domains import cartesian_grid_1d
     from tests.support.inference import TIMES, solver
 
-    scale = 0.02
+    scale, rest = 0.02, np.sqrt((1.0 - coupling) * (1.0 + coupling))
 
     def a(t):
         return scale / jnp.sqrt(5.0) * jnp.ones_like(t)
 
     def b(t):
-        return scale * (-0.9 / jnp.sqrt(5.0) + jnp.sqrt(0.19) * (4.0 * t - 2.0) / jnp.sqrt(10.0))
+        return scale * (-coupling / jnp.sqrt(5.0) + rest * (4.0 * t - 2.0) / jnp.sqrt(10.0))
 
     spec = ds.problem(name)
     spec.domain("line", cartesian_grid_1d(1, 0.0, 1.0, method="fvm"))
-    rate = spec.param("rate", value=0.9, learnable=True)
+    rate = spec.param("rate", value=0.9, learnable=True, bounds=rate_bounds)
     source = spec.param("source", value=0.0, learnable=True)
     spec.field("u", mass="differential", scale=1.0, init=lambda x: jnp.ones_like(x))
     spec.equation(writes="u", reads=("u",))(lambda q: -0.5 * q.u)
@@ -427,12 +428,12 @@ def test_two_fits_of_one_study_make_the_same_attempts(joint_fit, again):
     """A later fit of the study, after the module's other fits, repeats the first fit's
     attempts and ends at its point and cost to the last bit."""
     counts = ("attempts", "accepted", "blocks", "value")
-    # measured 5 attempts, 5 accepted, 6 blocks and 5 value requests, CPU VM 2026-10-22,
-    # pytest tests/contracts/test_lowered_study.py
+    # measured 5 attempts, 5 accepted, 6 blocks and 6 value requests (5 trials and the start),
+    # CPU workstation 2026-12-08, pytest tests/contracts/test_lowered_study.py
     assert (
         {name: int(again.work[name]) for name in counts}
         == {name: int(joint_fit.work[name]) for name in counts}
-        == {"attempts": 5, "accepted": 5, "blocks": 6, "value": 5}
+        == {"attempts": 5, "accepted": 5, "blocks": 6, "value": 6}
     )
     np.testing.assert_array_equal(again.params, joint_fit.params)
     assert again.cost == joint_fit.cost
@@ -1059,3 +1060,119 @@ def test_accepted_steps_report_the_predicted_decrease_their_gain_ratio_divides(
             info.rho, (before.cost - info.cost) / info.predicted, rtol=1e-8
         )
     assert "pred=" in path.read_text()
+
+
+@pytest.mark.parametrize("held", ["inequality", "equality"])
+def test_a_box_side_crossed_under_a_held_row_is_held_while_the_other_values_take_their_step(held):
+    """cell-a's row (source_a <= 1, or the equality row source_a = 1) is held at the start, where
+    the rate's gradient is 0, and the step that takes cell-b's source to its minimum drags the
+    rate 76 times past its lower bound: the first step holds both at their boundaries and takes
+    cell-b's source to the minimum under them, instead of shortening the whole step to 1/76 at
+    the rate's bound."""
+    from diff_soup.optimization.inference.statistics import LinearConstraint
+
+    m = np.array([2.0, 2.0, 1.1])
+    if held == "inequality":
+        limits = {"cell-a": jnp.asarray(1.0), "cell-b": jnp.asarray(5.0)}
+        rows = inf.InequalityRows(lambda own, w, d: own[:1] - d, level="cell", data=limits)
+        optimizer = inf.TrustRegion(max_steps=1, radius_init=100.0, inequalities=(rows,))
+    else:
+        row = LinearConstraint({"source@cell-a": 1.0}, rhs=1.0)
+        optimizer = inf.TrustRegion(max_steps=1, radius_init=100.0, constraints=(row,))
+    toy = _linear_toy(f"box_and_{held}_toy", m, rate_bounds=(1.99, None))
+    records = _Records()
+    small_fit(toy.with_start(np.array([2.0, 1.0, 2.1])), optimizer, callbacks=(records,))
+    # The minimum with rate = 1.99 and source_a = 1 held: source_b's row of H (z - m) vanishes.
+    expected = np.array([1.99, 1.0, m[2] + 0.9 * (1.99 - m[0])])
+    # measured 2.2e-16 worst difference, both rows (source_b at 2.078, 1/76 of its way, when the
+    # whole step was shortened), CPU workstation 2026-12-08, tests/contracts/test_lowered_study.py
+    np.testing.assert_allclose(records.steps[0][0].params, expected, rtol=0.0, atol=1e-10)
+
+
+def test_rows_on_a_nearly_singular_model_let_the_fit_take_its_gauss_newton_steps():
+    """Rows that never bind, on a model whose matrix is nearly singular (coupling 1 - 1e-9), from
+    a start 1 along its soft direction: the solve under the rows counts as refined at the
+    accuracy the matrix allows, and the fit steps to the minimum's cost, 0."""
+    m = np.array([3.0, 2.0, 1.1])
+    rows = inf.InequalityRows(lambda own, w, d: own[:1] - 10.0, level="cell")
+    toy = _linear_toy("singular_rows_toy", m, coupling=1.0 - 1e-9)
+    start = m + np.ones(3) / np.sqrt(3.0) + np.array([0.0, 0.01, -0.01])
+    fit = small_fit(toy.with_start(start), inf.TrustRegion(max_steps=10, inequalities=(rows,)))
+    # measured 1.0e-27 of the start's cost after 4 accepted steps (the first attempt raised "could
+    # not bracket" when the residual was measured against |H s|), CPU workstation 2026-12-08
+    assert fit.n_accepted > 0 and fit.cost <= 1e-12 * fit.cost_history[0]
+
+
+def _pulled_toy(name, m):
+    """The linear toy (m its minimum) on one model per owner, whose observation, under forward
+    differentiation only, is pulled halfway to the owner's data: a request with derivatives
+    finds a quarter of the cost a request without finds at the same point, the same minimum."""
+    import jax.numpy as jnp
+
+    from diff_soup.domains import cartesian_grid_1d
+    from tests.support.inference import TIMES, solver
+
+    scale, times = 0.02, jnp.asarray(TIMES)
+
+    def basis(t):
+        b = -0.9 / jnp.sqrt(5.0) + jnp.sqrt(0.19) * (4.0 * t - 2.0) / jnp.sqrt(10.0)
+        return scale / jnp.sqrt(5.0) * jnp.ones_like(t), scale * b
+
+    @jax.custom_jvp
+    def pulled(value, data):
+        return value
+
+    @pulled.defjvp
+    def _pulled_jvp(primals, tangents):
+        return primals[0] + 0.5 * (primals[1] - primals[0]), tangents[0]
+
+    experiments, handles = [], []
+    for i, owner in enumerate(("cell-a", "cell-b")):
+        spec = ds.problem(f"{name}_{owner}")
+        spec.domain("line", cartesian_grid_1d(1, 0.0, 1.0, method="fvm"))
+        rate = spec.param("rate", value=0.9, learnable=True)
+        handles.append((rate, spec.param("source", value=0.0, learnable=True)))
+        spec.field("u", mass="differential", scale=1.0, init=lambda x: jnp.ones_like(x))
+        spec.equation(writes="u", reads=("u",))(lambda q: -0.5 * q.u)
+
+        def observed(q, own=m[1 + i]):
+            a, b = basis(q.t)
+            return pulled(q.p.rate * a + q.p.source * b, m[0] * a + own * b)
+
+        spec.observe.scalar(name="exact", fn=observed)
+        a, b = basis(times)
+        measurement = inf.Measurement(
+            "exact", times=times, values=m[0] * a + m[1 + i] * b, observe="exact",
+            likelihood=inf.Gaussian(scale),
+        )
+        experiments.append(
+            inf.Experiment(
+                model=spec.build(), solver=solver(), t_span=(0.0, 1.0),
+                initial_state=spec.assemble_state({}), measurements=(measurement,), id=owner,
+            )
+        )
+    parameters = ds.ParameterSet(shared=(handles[0][0],), varying={"cell": (handles[0][1],)})
+    clusters = {"cell": ("cell-a", "cell-b")}
+    return ds.lower(
+        inf.Study(tuple(experiments), parameters=parameters, clusters=clusters, independent=True)
+    )
+
+
+def test_the_gain_ratio_compares_costs_of_requests_without_derivatives_only():
+    """On a model whose request with derivatives finds a quarter of the cost a request without
+    finds, each step is judged on two costs of requests without: the fit reaches the minimum,
+    warns once of the disagreement and reports it at every attempt (judged against the other
+    kind's cost at its point, every step would be rejected)."""
+    m = np.array([3.0, 2.0, 1.1])
+    records = _Records()
+    with pytest.warns(RuntimeWarning, match="value request"):
+        fit = small_fit(
+            _pulled_toy("pulled_toy", m).with_start(np.array([2.0, 0.5, 0.5])),
+            inf.TrustRegion(max_steps=40),
+            callbacks=(records,),
+        )
+    disagreement = records.steps[0][0].pass_disagreement
+    # measured -0.75 to 1.1e-16, then 2.4e-8 from m after 26 steps (none accepted, 1.5 from m,
+    # against the blocks cost), CPU workstation 2026-12-08, tests/contracts/test_lowered_study.py
+    assert fit.n_accepted > 0 and abs(disagreement + 0.75) <= 1e-12
+    np.testing.assert_allclose(fit.params, m, rtol=0.0, atol=1e-6)

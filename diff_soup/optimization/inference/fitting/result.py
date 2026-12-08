@@ -131,7 +131,12 @@ class StepInfo:
     its ``max_evaluations`` budgets. ``predicted`` is the trust-region model's
     decrease of the cost for the trial step; ``rho`` is the actual decrease over
     it. It is ``None`` for a solver that does not report it and for an attempt
-    whose trial has no model decrease.
+    whose trial has no model decrease. For ``TrustRegion`` on a lowered study
+    the decrease in ``rho`` is between two costs of the trials' request (a solve
+    without derivatives), the one at the current point included, never between
+    a cost of the matrix's request and one of the trials'; ``cost`` is the
+    matrix's. ``pass_disagreement`` is the first minus the second at the current
+    point, relative to the cost scale (``None`` for other solvers).
     """
 
     step: int
@@ -174,6 +179,10 @@ class StepInfo:
     member_stationarity: Optional[np.ndarray] = None
     # The model's decrease of the cost for the trial step (``rho`` is the actual one over it).
     predicted: Optional[float] = None
+    # The cost at the current point from a solve with derivatives (the matrix's request) minus
+    # the cost there from a solve without (the trials' request), relative to the cost scale.
+    # ``rho`` compares costs of the second kind only; this measures how far the two disagree.
+    pass_disagreement: Optional[float] = None
 
 
 @dataclass(frozen=True)

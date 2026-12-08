@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import time
+import warnings
 from collections.abc import Callable, Iterable, Mapping
 from numbers import Real
 from types import MappingProxyType
@@ -58,7 +59,6 @@ from diff_soup.optimization.inference.hierarchical._trust_step import (
     _GradientFloor,
     _noise_ceiling,
     _noise_trial_limit,
-    _trial_from,
     _trial_valid,
 )
 from diff_soup.optimization.inference.hierarchical._verdicts import (
@@ -89,6 +89,10 @@ from diff_soup.optimization.solvers._loop_judge import (
 if TYPE_CHECKING:
     from diff_soup.optimization.inference.hierarchical.level_solvers import TrustRegion
 
+# The fraction of an attempt's predicted decrease by which the two kinds of request's costs at
+# the current point must differ to be reported: a gain ratio on the matrix's cost would then
+# differ by more than a quarter, the ratio below which a trust region commonly shrinks.
+_RATIO_SHIFT = 0.25
 
 # ---------------------------------------------------------------------------
 # The joint attempt
@@ -124,13 +128,16 @@ def _rows_solve(rows, system, gradient, coordinates, radius, point, settings, bo
     (``_active_set.active_set``) flips which of them the system holds. The solve
     at zero damping holds the rows its full step would violate; when that set
     does not settle, ``z`` is the method's last iterate and the decrease ``nan``.
-    The trial is the active set's step on the attempt program, with a step that
-    holds a row taking the shortened candidate under the box; a step that does
+    The trial is the active set's step on the attempt program; a step that does
     not settle its set is the method's last iterate, its predicted decrease the
-    model's. A trial that crosses another row beyond its slack, as the rows are
-    nonlinear, is scaled back along its step to that row's boundary
-    (``traced_step_back``), and then moved back onto the rows it violates
-    (``traced_onto_rows``) and kept strictly inside the box.
+    model's. The box's finite sides are rows of the set too (``RowSet``, with
+    ``bounds``), so the method sees the subproblem's own step, before any box
+    handling, and holds a side the step would cross while it solves the step
+    again on the other coordinates. A trial that crosses another row beyond its
+    slack, as the rows are nonlinear, is scaled back along its step to that
+    row's boundary (``traced_step_back``), put back on a side it crosses by
+    rounding, moved back onto the rows it violates (``traced_onto_rows``) and
+    kept strictly inside the box.
     """
     c, C = inequality.traced_rows(rows, point)
     frozen = inequality.frozen_columns(system)
@@ -141,7 +148,6 @@ def _rows_solve(rows, system, gradient, coordinates, radius, point, settings, bo
     radius = jnp.asarray(radius, dtype=scale.dtype)
     none = jnp.zeros((rows.count,), dtype=bool)
     shape, columns = (1, rows.count), np.zeros((point.shape[0],), dtype=np.int64)
-    held_equality = int(np.shape(system.constraint_matrix)[0]) > 0
 
     def attempt(active):
         held = inequality.hold_rows(rows, placed, active)
@@ -173,21 +179,15 @@ def _rows_solve(rows, system, gradient, coordinates, radius, point, settings, bo
     z = jnp.where(settled, found.answer.z, scale * found.step)
     decrease = jnp.where(settled, found.answer.decrease, jnp.nan)
 
+    fixed = np.zeros((point.shape[0],), dtype=bool)
+    fixed[np.asarray(settings.fixed, dtype=np.int64)] = True
+
     def trial(active) -> _TrialAnswer:
-        out, held = attempt(active)
-        point_, norm, predicted = _trial_from(
-            held,
-            point,
-            gradient,
-            coordinates,
-            radius,
-            out[3],
-            out[4],
-            fixed=settings.fixed,
-            bounds=bounds,
-            equality=held_equality | jnp.any(active & placed.keep),
+        out, _ = attempt(active)
+        step = jnp.where(fixed, 0.0, out[3])
+        return _TrialAnswer(
+            step, jnp.linalg.norm(scale * step), out[4], out[5], out[6], out[7]
         )
-        return _TrialAnswer(point_ - point, norm, predicted, out[5], out[6], out[7])
 
     def make() -> Trial:
         first = trial(none)
@@ -213,6 +213,16 @@ def _rows_solve(rows, system, gradient, coordinates, radius, point, settings, bo
         predicted = jnp.where(
             shorter, _model_decrease(system, gradient, coordinates, step), predicted
         )
+        if bounds is not None:
+            # Every finite side is a row the method held or kept, so the step crosses a side
+            # by rounding only: it is put back on the side, the other coordinates as they are.
+            inside = jnp.clip(point + step, bounds[0], bounds[1]) - point
+            moved_back = jnp.any(inside != step)
+            step = jnp.where(moved_back, inside, step)
+            norm = jnp.where(moved_back, jnp.linalg.norm(scale * step), norm)
+            predicted = jnp.where(
+                moved_back, _model_decrease(system, gradient, coordinates, step), predicted
+            )
         moved = inequality.traced_onto_rows(rows, point + step, scale, ~frozen, bounds)
         if bounds is not None:
             moved = box.make_strictly_feasible(moved, bounds[0], bounds[1], rstep=0)
@@ -256,11 +266,36 @@ class _JointFit:
         # The bound of the gradient's error at the current point, from the lanes'
         # tolerances and blocks.
         self.floor = _GradientFloor(solver, route)
-        # The inequality rows kept at or below zero, or None.
+        # The inequality rows kept at or below zero, or None. A step that holds rows (the
+        # inequality rows it holds, or equality rows) meets the box as rows too, the box's
+        # sides among them (``RowSet._box_rows``); a fit with neither, or no box, has none.
         cut = None if solver.nested_at is None else route.names.index(solver.nested_at) + 1
-        self.rows = (
-            inequality.row_set(solver.inequalities, route, cut) if solver.inequalities else None
-        )
+        held = int(np.shape(route.constraint_matrix)[0]) > 0 and route.bounds is not None
+        self.rows = None
+        if solver.inequalities or held:
+            self.rows = inequality.row_set(
+                tuple(solver.inequalities or ()), route, cut, bounds=route.bounds
+            )
+            if not self.rows.count:
+                self.rows = None
+        # The latest request of every lane without derivatives (value or frozen): its point,
+        # its lane costs and the rungs they were solved at.
+        self.kept_pass: tuple | None = None
+        # The cost at the current point from a request without derivatives, the kind every
+        # trial's cost is, with its lane costs: the base of the gain ratio (``settle_base``).
+        self.base = float("nan")
+        self.base_lanes: np.ndarray | None = None
+        # The matrix's cost minus the base at the current point, relative to the cost scale,
+        # and the largest one and the number above the reporting threshold over the fit.
+        self.disagreement = float("nan")
+        self.disagreement_largest = 0.0
+        self.disagreement_points = 0
+        self.matrix_cost, self.disagreement_where = float("nan"), "the start point"
+        # The largest cost scale of the fit's current points so far (the start's, as the fit
+        # accepts only decreases): the yardstick of the evaluation noise in cost units, and
+        # whether the current point's disagreement is counted already.
+        self.noise_scale = 0.0
+        self.disagreement_counted = False
 
     def evaluate(self, mode: str, point: np.ndarray, lanes: Iterable[str] | None = None) -> Any:
         """One request at ``point``, every lane (or ``lanes``) at the rung it holds.
@@ -268,7 +303,8 @@ class _JointFit:
         A lane the evaluation solved at a higher rung holds that rung from then on.
         A request of the matrix's mode (``blocks``, or ``hessian`` under
         ``hessian="true"``) counts in the work's ``blocks``, a ``frozen`` one in
-        ``frozen``, any other in ``value``.
+        ``frozen``, any other in ``value``. A ``value`` or ``frozen`` request of
+        every lane is kept (``kept_pass``) for the base at that point.
         """
         results = self.route.evaluate(mode, point, **self.work.request(lanes))
         self.work.hold(results)
@@ -278,7 +314,117 @@ class _JointFit:
             self.work.frozen += 1
         else:
             self.work.value += 1
+        if mode in ("value", "frozen") and lanes is None:
+            self.kept_pass = (
+                np.array(point, copy=True),
+                np.array(results.cost, dtype=np.float64)[0],
+                self.work.lane_rungs.copy(),
+            )
         return results
+
+    def settle_base(self, point: np.ndarray, cost: float, *, where: str) -> None:
+        """The base of the gain ratio at the current point ``point``, whose matrix cost is ``cost``.
+
+        Every trial's cost comes from a request without derivatives (``value``, or
+        ``frozen`` in the nested mode's polish: the same forward solve), and the
+        matrix and its cost from one with them (``blocks``). The two are different
+        programs, and on a model whose solve takes its time steps differently in
+        each they disagree by more than the decreases the fit judges. So the ratio
+        compares a trial's cost with the cost at the current point from the trials'
+        own kind of request: at an accepted point that is the trial's request
+        itself, and only at the start, at a resumed point or after a polish that
+        moved the point is one more ``value`` request made. A lane whose rung rose
+        since that request is solved again at its new rung (``resolve``).
+
+        The matrix's cost minus the base, relative to the cost scale, is kept as
+        ``disagreement`` and reported in every attempt's ``StepInfo``; above the
+        evaluation noise and large enough to have changed an attempt's gain ratio
+        it is counted in the result's ``info`` and warned of once
+        (``report_disagreement``).
+        """
+        route, work = self.route, self.work
+        kept = self.kept_pass
+        if kept is None or not np.array_equal(kept[0], point):
+            results = self.evaluate("value", point)
+            failures, ignored = route.weigh(route.failures(results))
+            if failures:
+                raise ValueError(
+                    f"lane(s) {_failures_text(failures)} failed at {where} in the value mode, "
+                    f"where the {self.matrix} mode solved them; every lane has to solve at "
+                    f"{where} in both."
+                )
+            work.record(work.attempts, ignored, inner=False)
+            kept = self.kept_pass
+        lanes = np.array(kept[1], dtype=np.float64, copy=True)
+        raised = np.flatnonzero(work.lane_rungs > kept[2])
+        if raised.size:
+            lanes, _ = self.resolve(point, raised, kept[2], lanes)
+        penalty = route.regularizer_at(point)
+        self.base_lanes = lanes
+        self.base = float(np.sum(route.omega * lanes)) + (
+            0.0 if penalty is None else float(penalty[1])
+        )
+        settings = self.step_settings
+        relative_to = cost_scale(self.base, settings.cost_tol, settings.cost_atol)
+        with np.errstate(all="ignore"):
+            self.disagreement = float((cost - self.base) / relative_to)
+        # A matrix cost that is not known (nan) measures nothing.
+        size = abs(self.disagreement)
+        if np.isfinite(size):
+            self.disagreement_largest = max(self.disagreement_largest, size)
+        if np.isfinite(relative_to):
+            self.noise_scale = max(self.noise_scale, float(relative_to))
+        self.matrix_cost, self.disagreement_where = cost, where
+        self.disagreement_counted = False
+
+    def report_disagreement(self, predicted: float) -> None:
+        """Count, and warn of once, a disagreement that would have misjudged this attempt.
+
+        The disagreement matters where a gain ratio on the matrix's cost would
+        differ from the one on the base by more than ``_RATIO_SHIFT``, the
+        fraction of the predicted decrease ``predicted``, and where it exceeds the
+        evaluation noise in cost units: ``disagreement_threshold`` times the
+        largest cost scale of the fit's current points (``noise_scale``). A
+        cost's error from outputs solved to a relative tolerance is about that
+        tolerance times the residual times the outputs, which does not fall with
+        the cost: near an exact fit two solves to the tolerance differ by many
+        times the cost, and by about as much as where the misfit was large. Only a
+        disagreement above both is the engine's and not the tolerance's. Each
+        current point is counted once.
+        """
+        gap = abs(self.matrix_cost - self.base)
+        noise = self.disagreement_threshold() * self.noise_scale
+        if self.disagreement_counted or not (
+            np.isfinite(gap)
+            and np.isfinite(predicted)
+            and predicted > 0.0
+            and gap > _RATIO_SHIFT * predicted
+            and gap > noise
+        ):
+            return
+        self.disagreement_counted = True
+        self.disagreement_points += 1
+        if self.disagreement_points == 1 and is_primary():
+            warnings.warn(
+                f"TrustRegion: at {self.disagreement_where} the cost of the {self.matrix} "
+                f"request (with derivatives) is {self.matrix_cost:.8g} and that of a value "
+                f"request (without) is {self.base:.8g}: {self.disagreement:+.2g} of the cost "
+                f"apart, beyond the evaluation noise {noise:.2g} in cost units, and "
+                f"{gap / predicted:.2g} of the step's predicted decrease. The fit judges its "
+                "steps on value requests alone; the cost it reports is the other's. "
+                "StepInfo.pass_disagreement holds the difference at every attempt.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+
+    def disagreement_threshold(self) -> float:
+        """The evaluation-noise ceiling, relative: the lanes' solver tolerance, ``sqrt(eps)`` when unknown.
+
+        Times ``noise_scale`` it is the gap of the two kinds of request's costs
+        above which a disagreement is reported.
+        """
+        ceiling = _noise_ceiling(self.route)
+        return float(np.sqrt(np.finfo(np.float64).eps)) if ceiling is None else ceiling
 
     def resolve(
         self, point: np.ndarray, raised: np.ndarray, before: np.ndarray, lane_costs: np.ndarray
@@ -606,7 +752,15 @@ class _JointFit:
                 "linear_solver": "cholesky",
                 "subproblem": self.subproblem,
                 "active_bounds": box.active_bounds(loop.point, route.bounds),
-                "inequality_rows": 0 if self.rows is None else int(self.rows.count),
+                "inequality_rows": 0 if self.rows is None else int(self.rows.specs),
+                # The cost of the matrix's request minus that of a value request, relative to
+                # the cost scale: at the end point, the largest at any current point of the
+                # fit, the relative noise ceiling (times the start's cost scale, the gap
+                # above which it is reported), and the current points reported.
+                "pass_disagreement": self.disagreement,
+                "pass_disagreement_largest": self.disagreement_largest,
+                "pass_disagreement_threshold": self.disagreement_threshold(),
+                "pass_disagreement_points": self.disagreement_points,
             },
             work=work.mapping(),
             state=state,
@@ -827,6 +981,7 @@ class _JointFit:
         system, lane_costs = self.blocks(x, start=state is None)
         x, system, lane_costs = self.at_start(x, system, lane_costs, fresh=state is None)
         cost = float(system.cost)
+        self.settle_base(x, cost, where="the start point" if state is None else "the resumed point")
         if state is None:
             # A fresh fit's first record holds the retries of the start's request.
             record = self.record(float("nan"), float("nan"), False, x, ())
@@ -851,7 +1006,7 @@ class _JointFit:
         # made, and the judgment once on it, its answer dropped.
         previous = no_previous(dtype)
         proposal = self.propose(system, loop, previous)
-        self.judge(loop, loop.cost, self.outcome_of(proposal, loop.radius, False, False, np.inf))
+        self.judge(loop, self.base, self.outcome_of(proposal, loop.radius, False, False, np.inf))
 
         for callback in self.callbacks:
             callback.on_start(route.n, route.view.n_residuals, solver.max_steps)
@@ -906,8 +1061,10 @@ class _JointFit:
                     # A lane that moved to a higher rung at the trial is solved again at
                     # the current point at its new rung, so that the gain ratio compares
                     # costs of the same rung; the model there stays the earlier rung's.
-                    lane_costs, change = self.resolve(loop.point, raised, before, lane_costs)
-                    loop.cost += change
+                    self.base_lanes, change = self.resolve(
+                        loop.point, raised, before, self.base_lanes
+                    )
+                    self.base += change
                 if failures:
                     invalid = True
                     work.invalid_trials += 1
@@ -923,9 +1080,12 @@ class _JointFit:
                     trial_cost = route.trial_cost(results, trial)
 
             predicted = float(proposal.predicted)
+            self.report_disagreement(predicted)
+            # The gain ratio's base is the current point's cost from the trials' own kind of
+            # request (``settle_base``), never the matrix request's ``loop.cost``.
             rho, accepted, radius, reason, after = self.judge(
                 loop,
-                loop.cost,
+                self.base,
                 self.outcome_of(proposal, loop.radius, trial_ok, invalid, trial_cost),
             )
             rho, accepted = float(rho), bool(accepted)
@@ -945,6 +1105,7 @@ class _JointFit:
                     predicted=predicted,
                     level=None if np.isnan(level) else level,
                 )
+                self.settle_base(np.asarray(loop.point), loop.cost, where="an accepted point")
             work.attempted(accepted)
             loop.radius_history.append(loop.radius)
             loop.keep(after.trials)
@@ -963,6 +1124,7 @@ class _JointFit:
                 state=self.state(loop),
                 stationarity=float(proposal.stationarity),
                 predicted=None if invalid or not np.isfinite(predicted) else predicted,
+                pass_disagreement=self.disagreement,
             )
             # The stop tests of this attempt run at the start of the next proposal, at the
             # point it left, with the callbacks' request and the evaluations made; the
