@@ -1,9 +1,9 @@
 {
   "budgets": {
-    "test_files": 56,
-    "test_functions": 581,
-    "collected_tests": 1000,
-    "source_lines": 21389
+    "test_files": 57,
+    "test_functions": 585,
+    "collected_tests": 1004,
+    "source_lines": 21622
   },
   "tier_budgets": {
     "public_api": {
@@ -13,10 +13,10 @@
       "lines": 7743
     },
     "contracts": {
-      "files": 23,
-      "functions": 265,
-      "collected": 505,
-      "lines": 8829
+      "files": 24,
+      "functions": 269,
+      "collected": 509,
+      "lines": 9062
     },
     "performance_contracts": {
       "files": 3,
@@ -122,6 +122,7 @@
     "tests/contracts/test_architecture.py",
     "tests/contracts/test_inference_problem.py",
     "tests/contracts/test_lowered_study.py",
+    "tests/contracts/test_side_by_side_batches.py",
     "tests/contracts/test_structural_fitting.py",
     "tests/contracts/test_study_fingerprint.py",
     "tests/contracts/test_packaging.py",
@@ -184,6 +185,7 @@
     "tests/contracts/test_architecture.py",
     "tests/contracts/test_inference_problem.py",
     "tests/contracts/test_lowered_study.py",
+    "tests/contracts/test_side_by_side_batches.py",
     "tests/contracts/test_structural_fitting.py",
     "tests/contracts/test_study_fingerprint.py",
     "tests/contracts/test_packaging.py",
@@ -338,6 +340,10 @@
     {
       "file": "tests/contracts/test_inference_problem.py",
       "feature": "InferenceProblem: one fit for equivalent declarations, clusters and layouts, flat parameter order, priors, with_data, windows and their stored initialization"
+    },
+    {
+      "file": "tests/contracts/test_side_by_side_batches.py",
+      "feature": "Side-by-side batches: records whose pieces differ in kind and number share one bucket and one compiled program and give in it what they give alone; a failed record is solved again from smaller first steps without its batch; a paused solve reports the counts of the solve that does not pause; a solver's solve is entered once per part of a paused piece"
     },
     {
       "file": "tests/contracts/test_lowered_study.py",
