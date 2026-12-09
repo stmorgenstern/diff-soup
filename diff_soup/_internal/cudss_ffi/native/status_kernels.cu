@@ -11,6 +11,11 @@
 // result. Magnitudes are reduced as the bits of their float64 value (non-negative IEEE numbers
 // order like their bit patterns): the largest with an atomic maximum, the smallest with an
 // atomic maximum of the complement, so that a zeroed result is the identity of both.
+//
+// The backward error of a status solve splits a long lane over blocks too, but adds its float64
+// sums without atomics: each block writes its partial sums into its own rows of the right-hand
+// side, and a second kernel adds them in block order, so the result does not depend on the
+// order in which blocks finish.
 
 #include "complex_scalar.cuh"
 #include "status_kernels.h"
@@ -224,6 +229,8 @@ __global__ void __launch_bounds__(kThreads)
         const int64_t row = k - lane * n;
         const V* v = values + lane * nse;
         V sum = static_cast<V>(0);
+        // Unrolled by 4; the entries are still added in order, so the sum is the same.
+#pragma unroll 4
         for (int32_t p = offsets[row]; p < offsets[row + 1]; ++p) {
             sum += v[p] * ProbeSolution<T>(columns[p]);
         }
@@ -291,6 +298,8 @@ __device__ __forceinline__ void ProbeRow(const int32_t* __restrict__ offsets,
     using W = typename Wide<V>::type;
     W product = W(0);
     double terms = 0.0;
+    // Unrolled by 4; the entries are still added in order, so the sums are the same.
+#pragma unroll 4
     for (int32_t p = offsets[row]; p < offsets[row + 1]; ++p) {
         const W a = W(v[p]);
         const W y = W(x[columns[p]]);
@@ -371,6 +380,147 @@ __global__ void __launch_bounds__(kThreads)
         error = sizes > 0.0 ? sqrt(left / sizes) : __longlong_as_double(0x7ff0000000000000ll);
     }
     for (int64_t i = threadIdx.x; i < n; i += kThreads) SetReal(bl + i, i == 0 ? error : 0.0);
+}
+
+// A lane of more rows than one block holds is split over blocks of about kProbeRowsPerBlock rows
+// each (QueueProbeBackwardErrors), so that the probe of one lane fills the card instead of one of
+// its multiprocessors. Block `part` of `parts` owns rows [part * n / parts, (part + 1) * n /
+// parts) of its lane: at least kProbeRowsPerBlock / 2 rows, as many as fill the kPartialWords
+// words of its result. It reads only its own rows of `b`.
+constexpr int64_t kProbeRowsPerBlock = kThreads;
+// A block's result: three float64 (its largest residual or size, nan when one of its rows is not
+// finite; then its sum of squared residuals and its sum of squared sizes, both scaled by that
+// largest), as six 32-bit words at the start of its own rows of `b`.
+constexpr int kPartialWords = 6;
+
+__device__ __forceinline__ int64_t PartFirstRow(int64_t part, int64_t parts, int64_t n) {
+    return part * n / parts;
+}
+
+__device__ __forceinline__ void StorePartial(uint32_t* words, int k, double value) {
+    const unsigned long long bits = static_cast<unsigned long long>(__double_as_longlong(value));
+    words[2 * k] = static_cast<uint32_t>(bits);
+    words[2 * k + 1] = static_cast<uint32_t>(bits >> 32);
+}
+
+__device__ __forceinline__ double LoadPartial(const uint32_t* words, int k) {
+    const unsigned long long bits = static_cast<unsigned long long>(words[2 * k]) |
+                                    (static_cast<unsigned long long>(words[2 * k + 1]) << 32);
+    return __longlong_as_double(static_cast<long long>(bits));
+}
+
+// The first of the two kernels of a split lane: each block measures its rows as
+// ProbeBackwardErrorsKernel measures a whole lane, scaled by its own largest term, writes zero
+// into its rows of `b` and then its result into their first words. Every sum is reduced in a
+// fixed order (a thread's rows in turn, then BlockReduce), so the result has the same bits from
+// run to run.
+template <typename V>
+__global__ void __launch_bounds__(kThreads)
+    ProbeBackwardPartsKernel(const int32_t* __restrict__ offsets,
+                             const int32_t* __restrict__ columns, const V* __restrict__ values,
+                             int64_t n, int64_t nse, int64_t parts, V* b,
+                             const V* __restrict__ x) {
+    __shared__ double warp_part[kWarps];
+    const int64_t lane = static_cast<int64_t>(blockIdx.x) / parts;
+    const int64_t part = static_cast<int64_t>(blockIdx.x) - lane * parts;
+    const int64_t first = PartFirstRow(part, parts, n);
+    const int64_t last = PartFirstRow(part + 1, parts, n);
+    const V* v = values + lane * nse;
+    const V* xl = x + lane * n;
+    V* bl = b + lane * n;
+    bool bad = false;
+    double largest = 0.0;
+    for (int64_t i = first + threadIdx.x; i < last; i += kThreads) {
+        double residual, size;
+        ProbeRow(offsets, columns, v, xl, bl[i], i, &residual, &size);
+        if (isfinite(residual) && isfinite(size)) {
+            largest = fmax(largest, fmax(residual, size));
+        } else {
+            bad = true;
+        }
+    }
+    bad = __syncthreads_or(bad) != 0;
+    largest = BlockReduce<true>(largest, warp_part);
+    double left = 0.0;
+    double sizes = 0.0;
+    if (!bad && largest > 0.0) {
+        for (int64_t i = first + threadIdx.x; i < last; i += kThreads) {
+            double residual, size;
+            ProbeRow(offsets, columns, v, xl, bl[i], i, &residual, &size);
+            residual /= largest;
+            size /= largest;
+            left += residual * residual;
+            sizes += size * size;
+        }
+        left = BlockReduce<false>(left, warp_part);
+        sizes = BlockReduce<false>(sizes, warp_part);
+    }
+    // BlockReduce waited for every thread's reads of `b`, so the rows can be replaced.
+    for (int64_t i = first + threadIdx.x; i < last; i += kThreads) SetReal(bl + i, 0.0);
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        uint32_t* words = reinterpret_cast<uint32_t*>(bl + first);
+        StorePartial(words, 0, bad ? __longlong_as_double(0x7ff8000000000000ll) : largest);
+        StorePartial(words, 1, left);
+        StorePartial(words, 2, sizes);
+    }
+}
+
+// The second kernel of a split lane, one block per lane: the lane's largest term is the largest
+// of its blocks', each block's sums are rescaled to it, and the sums are reduced in a fixed order
+// (block p by thread p mod kThreads in turn, then BlockReduce). The error is then what
+// ProbeBackwardErrorsKernel gives (nan, zero, an infinity, or the ratio), up to the rounding of
+// the order of the sums. The words of every block's result return to zero and the error goes
+// into the lane's first entry of `b`.
+template <typename V>
+__global__ void __launch_bounds__(kThreads)
+    ProbeBackwardFinishKernel(int64_t n, int64_t parts, V* b) {
+    __shared__ double warp_part[kWarps];
+    const int64_t lane = blockIdx.x;
+    V* bl = b + lane * n;
+    bool bad = false;
+    double largest = 0.0;
+    for (int64_t p = threadIdx.x; p < parts; p += kThreads) {
+        const double part_largest =
+            LoadPartial(reinterpret_cast<const uint32_t*>(bl + PartFirstRow(p, parts, n)), 0);
+        if (isnan(part_largest)) {
+            bad = true;
+        } else {
+            largest = fmax(largest, part_largest);
+        }
+    }
+    bad = __syncthreads_or(bad) != 0;
+    largest = BlockReduce<true>(largest, warp_part);
+    double error = 0.0;
+    if (bad) {
+        error = __longlong_as_double(0x7ff8000000000000ll);  // nan
+    } else if (largest > 0.0) {
+        double left = 0.0;
+        double sizes = 0.0;
+        for (int64_t p = threadIdx.x; p < parts; p += kThreads) {
+            const uint32_t* words =
+                reinterpret_cast<const uint32_t*>(bl + PartFirstRow(p, parts, n));
+            const double part_largest = LoadPartial(words, 0);
+            if (part_largest > 0.0) {
+                const double ratio = part_largest / largest;
+                const double square = ratio * ratio;
+                left += LoadPartial(words, 1) * square;
+                sizes += LoadPartial(words, 2) * square;
+            }
+        }
+        left = BlockReduce<false>(left, warp_part);
+        sizes = BlockReduce<false>(sizes, warp_part);
+        error = sizes > 0.0 ? sqrt(left / sizes) : __longlong_as_double(0x7ff0000000000000ll);
+    }
+    // Every thread read its blocks' results before the last BlockReduce returned (or before
+    // __syncthreads_or, when the sums were not needed); each clears the words it read.
+    __syncthreads();
+    for (int64_t p = threadIdx.x; p < parts; p += kThreads) {
+        uint32_t* words = reinterpret_cast<uint32_t*>(bl + PartFirstRow(p, parts, n));
+        for (int k = 0; k < kPartialWords; ++k) words[k] = 0u;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) SetReal(bl, error);
 }
 
 // Blocks of a grid-strided kernel over `total` entries: one entry per thread, at most 65,535
@@ -498,11 +648,28 @@ cudaError_t QueueProbeBackwardErrors(cudaStream_t stream, bool f64, const int32_
         x == nullptr || lanes > kMaxBlocks) {
         return cudaErrorInvalidValue;
     }
+    // A lane of at most kProbeRowsPerBlock rows takes one block; a longer one is split into
+    // blocks of about that many rows (at most kMaxBlocksPerLane, and no more than the grid holds),
+    // which depends on n alone, so a lane gives the same bits on any card.
+    int64_t parts = (n + kProbeRowsPerBlock - 1) / kProbeRowsPerBlock;
+    if (parts > kMaxBlocksPerLane) parts = kMaxBlocksPerLane;
+    if (parts > kMaxBlocks / lanes) parts = kMaxBlocks / lanes;
+    if (parts < 1) parts = 1;
     DispatchScalar(f64, complex, [&](auto, auto scalar) {
         using S = decltype(scalar);
-        ProbeBackwardErrorsKernel<S><<<static_cast<unsigned int>(lanes), kThreads, 0, stream>>>(
-            offsets, columns, static_cast<const S*>(values), n, nse, static_cast<S*>(b),
-            static_cast<const S*>(x));
+        if (parts == 1) {
+            ProbeBackwardErrorsKernel<S>
+                <<<static_cast<unsigned int>(lanes), kThreads, 0, stream>>>(
+                    offsets, columns, static_cast<const S*>(values), n, nse,
+                    static_cast<S*>(b), static_cast<const S*>(x));
+            return;
+        }
+        ProbeBackwardPartsKernel<S>
+            <<<static_cast<unsigned int>(lanes * parts), kThreads, 0, stream>>>(
+                offsets, columns, static_cast<const S*>(values), n, nse, parts,
+                static_cast<S*>(b), static_cast<const S*>(x));
+        ProbeBackwardFinishKernel<S><<<static_cast<unsigned int>(lanes), kThreads, 0, stream>>>(
+            n, parts, static_cast<S*>(b));
     });
     return cudaGetLastError();
 }
