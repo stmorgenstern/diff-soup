@@ -245,11 +245,10 @@ def test_a_batched_refactor_keeps_the_factors_of_the_lanes_that_do_not_ask(layou
 @pytest.mark.parametrize("layout", ["stacked", "uniform"])
 def test_a_native_batch_settles_each_lanes_status_by_its_layout(layout):
     """A batch of a regular, a singular (zero row), a non-finite and a regular lane reports
-    SUCCESS, SINGULAR, NONFINITE and SUCCESS, and the regular lanes match NumPy: the stacked
-    system takes each lane's status from its rows of the factor diagonal (no status solve), the
-    uniform batch from one status solve. Both layouts keep float64 factors by default. The
-    analysis reports its layout; an unknown layout is refused, and so are downcast factors
-    (either mode) on the uniform batch."""
+    SUCCESS, SINGULAR, NONFINITE and SUCCESS, and the regular lanes match NumPy: either layout
+    takes each lane's status from one status solve of the batch. Both layouts keep float64 factors
+    by default. The analysis reports its layout; an unknown layout is refused, and so are downcast
+    factors (either mode) on the uniform batch."""
     backend = CuDSS()
     topology, values = _system()
     lanes = _lanes(values)
@@ -262,7 +261,7 @@ def test_a_native_batch_settles_each_lanes_status_by_its_layout(layout):
         (x, report), counts = _steady(backend, program, lanes)
     assert backend.contract_stats()["downcast_configurations"] == downcast
     assert backend.contract_analysis_info(analysis)["batch_layout"] == layout
-    assert counts["status_solves"] == {"stacked": 0, "uniform": 1}[layout]
+    assert counts["status_solves"] == 1
     assert np.asarray(report.status).tolist() == [
         SolveStatus.SUCCESS,
         SolveStatus.SINGULAR,
@@ -279,6 +278,103 @@ def test_a_native_batch_settles_each_lanes_status_by_its_layout(layout):
         with pytest.raises(ds.ConfigurationError, match="batch_layout must|the stacked batch_l"):
             options = {"batch_layout": value, "downcast_factors": mode}
             analyze(topology, backend=backend, options=options)
+
+
+def _scales(rows_by, cols_by):
+    """Row scales (``rows_by`` on rows ``i < N / 2``) and column scales (``cols_by`` on odd
+    columns)."""
+    return (
+        np.where(np.arange(N) < N // 2, rows_by, 1.0),
+        np.where(np.arange(N) % 2 == 1, cols_by, 1.0),
+    )
+
+
+@cudss_only
+@pytest.mark.parametrize("layout", ["stacked", "uniform"])
+def test_a_batch_redoes_alone_only_the_lane_its_factor_solves_inaccurately(layout):
+    """Lanes scaled by powers of two (rows by 2**-40 and columns by 2**30, or rows by 2**20 and
+    columns by 2**-50, 21 decades between their scales' products) are solved by the batch factor
+    without matching to rounding: they stay in the batch, and only the singular lane (a zero row)
+    is factored again alone, to SINGULAR. Every regular lane's solution equals the solve of a
+    factor of its own, and NumPy's solve of the unscaled matrix scaled back, to 1e-12 relative."""
+    backend = CuDSS()
+    topology, values = _system()
+    regular = {
+        0: (values, *_scales(2.0**-40, 2.0**30)),
+        2: (1.3 * values, *_scales(2.0**20, 2.0**-50)),
+        3: (0.7 * values, *_scales(1.0, 1.0)),
+    }
+    scaled = {
+        k: v * jnp.asarray(r[topology.rows] * c[topology.cols]) for k, (v, r, c) in regular.items()
+    }
+    singular = jnp.where(jnp.asarray(topology.rows == 5), 0.0, values)
+    lanes = jnp.stack([scaled[0], singular, scaled[2], scaled[3]])
+    analysis = analyze(topology, backend=backend, options={"batch_layout": layout})
+    with SolveContext(f"batch-accuracy-{layout}") as ctx:
+        program = jax.jit(jax.vmap(lambda v: solve_checked(factor(analysis, v, ctx=ctx), _B)[::2]))
+        (x, report), counts = _steady(backend, program, lanes)
+        alone = jax.jit(lambda v: solve(factor(analysis, v, ctx=ctx), _B)[0])
+        singles = {k: np.asarray(alone(lanes[k])) for k in regular}
+    assert counts["lane_rescues"] == 1
+    assert np.asarray(report.status).tolist() == [
+        SolveStatus.SUCCESS,
+        SolveStatus.SINGULAR,
+        SolveStatus.SUCCESS,
+        SolveStatus.SUCCESS,
+    ]
+    for k, (v, r, c) in regular.items():
+        exact = np.linalg.solve(_matrix(topology, v), np.asarray(_B) / r) / c
+        # measured 2.2e-14 against the factor alone (both layouts), RTX 4070 Ti, cuDSS 1.0.0.35,
+        # 2026-12-08, pytest tests/contracts/test_linear_cudss.py -k redoes_alone
+        np.testing.assert_allclose(x[k], singles[k], rtol=1e-12, atol=0)
+        # measured 1.4e-14 in the same run (NumPy's pivoted solve of scaled lane 0: 1.5e-12)
+        np.testing.assert_allclose(x[k], exact, rtol=1e-12, atol=0)
+
+
+# Row and column scales that give the system of _system the spread of cell 28's iteration matrix
+# (64 crystals, 6,500 rows; 236 lanes of four-lane batches of its first 2,700 s of charge, 12 GB
+# card, 2026-12-08): their products span 22 decades, LU without pivoting of the scaled matrix has
+# pivots from 4.3e-9 to 4.1e13 (cell 28's batch factor: 3e-9 to 1e13, smallest over largest
+# 5e-24 to 1.6e-21), and a backward stable solve misses the unscaled unknowns by about 1e-6
+# (measured here 2.4e-7 to 1.1e-6, batch and alone; cell 28: 1.5e-6 batch, 1.9e-6 alone).
+_CELL28_ROWS = 10.0 ** np.array([-9, 3, 0, 3, -9, 3, 0, 3])
+_CELL28_COLUMNS = 10.0 ** np.array([0, 10, 0, 7, 0, 10, 0, 7])
+
+
+@cudss_only
+@pytest.mark.parametrize("layout", ["stacked", "uniform"])
+def test_a_lane_with_the_pivot_spread_of_cell_28_stays_in_the_batch(layout):
+    """Lanes whose rows and unknowns differ in scale as cell 28's iteration matrix does are
+    solved by the batch factor to rounding of their terms, and none is factored again alone, with
+    no setting or environment variable. Each solution has a backward error of a few roundoffs
+    and equals the solve of a factor of its own, in the unknowns scaled by their columns, to
+    1e-14 of the largest."""
+    backend = CuDSS()
+    topology, values = _system()
+    cell = values * jnp.asarray(_CELL28_ROWS[topology.rows] * _CELL28_COLUMNS[topology.cols])
+    lanes, truth = _lanes(cell), 1.0 + np.arange(N) / 8.0
+    rhs = jnp.stack([_matrix(topology, lane) @ truth for lane in lanes])
+    analysis = analyze(topology, backend=backend, options={"batch_layout": layout})
+    with SolveContext(f"cell-28-like-{layout}") as ctx:
+        program = jax.jit(
+            jax.vmap(lambda v, b: solve_checked(factor(analysis, v, ctx=ctx), b)[::2])
+        )
+        (x, report), counts = _steady(backend, program, lanes, rhs)
+        alone = jax.jit(lambda v, b: solve(factor(analysis, v, ctx=ctx), b)[0])
+        singles = [np.asarray(alone(v, b)) for v, b in zip(lanes, rhs)]
+    assert counts["lane_rescues"] == 0
+    assert np.asarray(report.status).tolist() == [SolveStatus.SUCCESS] * 4
+    largest = np.abs(_CELL28_COLUMNS * truth).max()
+    for lane, b, xb, xa in zip(lanes, np.asarray(rhs), np.asarray(x), singles):
+        a = _matrix(topology, lane)
+        terms = np.hypot(np.linalg.norm(np.abs(a) @ np.abs(xb)), np.linalg.norm(b))
+        # measured backward errors 5.5e-17 to 2.4e-16 and scaled differences from the factor
+        # alone 1.4e-16 to 2.7e-16 of the largest (both layouts), RTX 4070 Ti, cuDSS 1.0.0.35,
+        # 2026-12-08, pytest tests/contracts/test_linear_cudss.py -k pivot_spread_of_cell_28
+        assert np.linalg.norm(a @ xb - b) <= 1e-15 * terms
+        np.testing.assert_allclose(
+            _CELL28_COLUMNS * xb, _CELL28_COLUMNS * xa, rtol=0, atol=1e-14 * largest
+        )
 
 
 @cudss_only

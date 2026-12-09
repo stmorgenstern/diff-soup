@@ -252,6 +252,127 @@ __global__ void __launch_bounds__(kThreads)
     }
 }
 
+__device__ __forceinline__ double Modulus(double x) { return fabs(x); }
+template <typename T>
+__device__ __forceinline__ double Modulus(const Complex<T>& z) {
+    return hypot(static_cast<double>(z.re), static_cast<double>(z.im));
+}
+template <typename T>
+__device__ __forceinline__ Complex<T> Difference(const Complex<T>& a, const Complex<T>& b) {
+    return Complex<T>(a.re - b.re, a.im - b.im);
+}
+__device__ __forceinline__ double Difference(double a, double b) { return a - b; }
+template <typename T>
+__device__ __forceinline__ void SetReal(T* out, double value) {
+    *out = static_cast<T>(value);
+}
+template <typename T>
+__device__ __forceinline__ void SetReal(Complex<T>* out, double value) {
+    *out = Complex<T>(static_cast<T>(value), static_cast<T>(0));
+}
+
+// The float64 type of a scalar type: double for float and double, Complex<double> for complex.
+template <typename V>
+struct Wide {
+    using type = double;
+};
+template <typename T>
+struct Wide<Complex<T>> {
+    using type = Complex<double>;
+};
+
+// Row `row` of a lane's status solve, in float64 whatever the factor's precision: the residual
+// |b - A x|_row, and the size of its terms sqrt(((|A| |x|)_row)^2 + |b_row|^2).
+template <typename V>
+__device__ __forceinline__ void ProbeRow(const int32_t* __restrict__ offsets,
+                                         const int32_t* __restrict__ columns,
+                                         const V* __restrict__ v, const V* __restrict__ x,
+                                         const V b, int64_t row, double* residual, double* size) {
+    using W = typename Wide<V>::type;
+    W product = W(0);
+    double terms = 0.0;
+    for (int32_t p = offsets[row]; p < offsets[row + 1]; ++p) {
+        const W a = W(v[p]);
+        const W y = W(x[columns[p]]);
+        product += a * y;
+        terms += Modulus(a) * Modulus(y);
+    }
+    const W wide_b = W(b);
+    *residual = Modulus(Difference(wide_b, product));
+    *size = hypot(terms, Modulus(wide_b));
+}
+
+// The largest (`kLargest`) or the sum of `value` over the threads of a block, returned to every
+// thread. Every thread of the block must call it.
+template <bool kLargest>
+__device__ __forceinline__ double BlockReduce(double value, double* warp_part) {
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const double other = __shfl_down_sync(0xffffffffu, value, offset);
+        value = kLargest ? fmax(value, other) : value + other;
+    }
+    if (threadIdx.x % 32 == 0) warp_part[threadIdx.x / 32] = value;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (int w = 1; w < kWarps; ++w) {
+            value = kLargest ? fmax(value, warp_part[w]) : value + warp_part[w];
+        }
+        warp_part[0] = value;
+    }
+    __syncthreads();
+    const double result = warp_part[0];
+    __syncthreads();  // warp_part is free for the next reduction
+    return result;
+}
+
+// One block per lane (status_kernels.h, QueueProbeBackwardErrors): the largest residual or size
+// of the lane's rows, then the sums of their squares scaled by it (so that no square overflows
+// or underflows), then the ratio into the lane's first entry of `b` and zero into the others.
+// Every thread reads its rows of `b` before the reductions, which wait for every thread, and
+// writes after them, so the replacement is in place.
+template <typename V>
+__global__ void __launch_bounds__(kThreads)
+    ProbeBackwardErrorsKernel(const int32_t* __restrict__ offsets,
+                              const int32_t* __restrict__ columns, const V* __restrict__ values,
+                              int64_t n, int64_t nse, V* b, const V* __restrict__ x) {
+    __shared__ double warp_part[kWarps];
+    const int64_t lane = blockIdx.x;
+    const V* v = values + lane * nse;
+    const V* xl = x + lane * n;
+    V* bl = b + lane * n;
+    bool bad = false;
+    double largest = 0.0;
+    for (int64_t i = threadIdx.x; i < n; i += kThreads) {
+        double residual, size;
+        ProbeRow(offsets, columns, v, xl, bl[i], i, &residual, &size);
+        if (isfinite(residual) && isfinite(size)) {
+            largest = fmax(largest, fmax(residual, size));
+        } else {
+            bad = true;
+        }
+    }
+    bad = __syncthreads_or(bad) != 0;
+    largest = BlockReduce<true>(largest, warp_part);
+    double error = 0.0;
+    if (bad) {
+        error = __longlong_as_double(0x7ff8000000000000ll);  // nan
+    } else if (largest > 0.0) {
+        double left = 0.0;
+        double sizes = 0.0;
+        for (int64_t i = threadIdx.x; i < n; i += kThreads) {
+            double residual, size;
+            ProbeRow(offsets, columns, v, xl, bl[i], i, &residual, &size);
+            residual /= largest;
+            size /= largest;
+            left += residual * residual;
+            sizes += size * size;
+        }
+        left = BlockReduce<false>(left, warp_part);
+        sizes = BlockReduce<false>(sizes, warp_part);
+        error = sizes > 0.0 ? sqrt(left / sizes) : __longlong_as_double(0x7ff0000000000000ll);
+    }
+    for (int64_t i = threadIdx.x; i < n; i += kThreads) SetReal(bl + i, i == 0 ? error : 0.0);
+}
+
 // Blocks of a grid-strided kernel over `total` entries: one entry per thread, at most 65,535
 // blocks, at least one.
 unsigned int StridedBlocks(int64_t total) {
@@ -364,6 +485,24 @@ cudaError_t QueueProbeRightHandSides(cudaStream_t stream, bool f64, const int32_
         using S = decltype(scalar);
         ProbeRightHandSidesKernel<R, S><<<blocks, kThreads, 0, stream>>>(
             offsets, columns, static_cast<const S*>(values), n, nse, total, static_cast<S*>(b));
+    });
+    return cudaGetLastError();
+}
+
+cudaError_t QueueProbeBackwardErrors(cudaStream_t stream, bool f64, const int32_t* offsets,
+                                     const int32_t* columns, const void* values, int64_t n,
+                                     int64_t nse, int64_t lanes, void* b, const void* x,
+                                     bool complex) {
+    if (n <= 0 || lanes <= 0) return cudaSuccess;
+    if (offsets == nullptr || columns == nullptr || values == nullptr || b == nullptr ||
+        x == nullptr || lanes > kMaxBlocks) {
+        return cudaErrorInvalidValue;
+    }
+    DispatchScalar(f64, complex, [&](auto, auto scalar) {
+        using S = decltype(scalar);
+        ProbeBackwardErrorsKernel<S><<<static_cast<unsigned int>(lanes), kThreads, 0, stream>>>(
+            offsets, columns, static_cast<const S*>(values), n, nse, static_cast<S*>(b),
+            static_cast<const S*>(x));
     });
     return cudaGetLastError();
 }

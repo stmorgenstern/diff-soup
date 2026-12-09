@@ -46,7 +46,11 @@ How the pieces fit:
   stacked system factors the other lanes again from the values they hold.
   An analysis with ``deterministic`` or ``hybrid_memory``, which cuDSS's
   uniform batch refuses, runs a native batch lane by lane in either layout,
-  each lane on a factorization of its own, with the same results.
+  each lane on a factorization of its own, with the same results. A batch
+  factors without matching; after every numeric phase each lane solves a
+  system with a known answer, and a lane whose solve leaves a backward error
+  ``||b - A x|| / sqrt(|| |A| |x| ||**2 + ||b||**2)`` above ``eps**0.75`` (or
+  a non-finite one) is factored and solved again alone, with matching.
 - An empty factor ([empty_factor][diff_soup.linear.empty_factor]) has the
   handle ``(context id, -1, -1)``: slot ``-1`` holds nothing. A solve on an
   empty lane returns ``nan`` with ``SolveStatus.EMPTY`` without calling
@@ -1735,14 +1739,17 @@ def contract_stats() -> dict:
         ask, a stacked tile factors all its lanes),
         ``lanes_factored_unasked`` (of those, lanes of a stacked tile that
         the request did not ask for, factored again from the values they
-        hold), ``status_solves`` (solves of uniform-batch tiles that settle
-        their lanes' statuses, and of factors of the symmetric indefinite
-        factorization that settle theirs; a stacked tile reads its lanes'
-        statuses from its factor diagonal), ``batch_analyses`` (analyses of batch tiles, also counted
+        hold), ``status_solves`` (solves of batch tiles that settle their
+        lanes' statuses by the backward error of a solve with a known
+        answer, one after every numeric phase of a tile, and of factors of
+        the symmetric indefinite factorization that settle theirs),
+        ``batch_analyses`` (analyses of batch tiles, also counted
         in ``cold_analyses`` or ``seeded_analyses``), ``lane_rescues`` and
         ``lane_rescue_solves`` (lanes of a batch factored and solved again
         on their own, with matching, because the batch factor did not serve
-        them), ``lanes_factored_alone`` and ``lane_solves_alone`` (lanes of
+        them: its solve of the lane left a backward error above
+        ``eps**0.75`` of the sizes of the terms, or a non-finite one),
+        ``lanes_factored_alone`` and ``lane_solves_alone`` (lanes of
         a batch factored and solved on a factorization of their own because
         the analysis runs in deterministic or hybrid memory mode, which
         cuDSS's uniform batch refuses),

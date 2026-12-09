@@ -60,8 +60,10 @@ inline double LargestMagnitude(const LaneStatusWords& words) {
 
 // The status solve of a batch factor, whose per-lane diagonals cuDSS does not report: every lane
 // solves A_l x = A_l x* for the known solution x*_i = 1 + (i mod 7) / 8 (exact in float32 and
-// float64, between 1 and kProbeSolutionLargest), and the error x - x* of each lane, scanned by
-// QueueLaneStatusScan, tells whether the batch factor serves that lane.
+// float64, between 1 and kProbeSolutionLargest), and the backward error of each lane's solution
+// (QueueProbeBackwardErrors), scanned by QueueLaneStatusScan, tells whether the batch factor
+// serves that lane. A symmetric indefinite single factor's status solve reads its error x - x*
+// (QueueProbeErrors) instead.
 constexpr double kProbeSolutionLargest = 1.75;
 
 // Queue on `stream` the right-hand sides b_l = A_l x* of `lanes` lanes. A_l is the CSR matrix of
@@ -72,6 +74,28 @@ constexpr double kProbeSolutionLargest = 1.75;
 cudaError_t QueueProbeRightHandSides(cudaStream_t stream, bool f64, const int32_t* offsets,
                                      const int32_t* columns, const void* values, int64_t n,
                                      int64_t nse, int64_t lanes, void* b, bool complex = false);
+
+// Queue on `stream` the backward error of the solutions `x` of the right-hand sides `b`
+// (`lanes` lanes of `n` entries, lane l at l * n) for the CSR matrices of
+// QueueProbeRightHandSides: entry 0 of lane l of `b` is replaced by
+//
+//     ||b_l - A_l x_l||_2 / sqrt(|| |A_l| |x_l| ||_2^2 + ||b_l||_2^2)
+//
+// and every other entry of the lane by zero, so the largest entry of a lane (as
+// QueueLaneStatusScan reads it) is the lane's error. This is the residual against the sizes of
+// the terms that make it, measured entry by entry and summed as the joint solve measures its
+// own (optimization/inference/hierarchical/_level_solve.py): a few roundoffs for a backward
+// stable solve however the lane's rows and unknowns differ in scale, the growth of the factor
+// times that for an unstable one. It does not change when a column of A_l is scaled (with x_l
+// scaled inversely). Residuals and sizes are formed in float64 (complex128) whatever the
+// factor's precision; complex entries take moduli, and the error is written to the real part
+// with a zero imaginary part. A lane with a non-finite residual or size gets nan, a lane whose
+// terms are all zero gets zero (an infinity if its residual is not). Nothing is waited for.
+// Returns the first CUDA error of the queued work.
+cudaError_t QueueProbeBackwardErrors(cudaStream_t stream, bool f64, const int32_t* offsets,
+                                     const int32_t* columns, const void* values, int64_t n,
+                                     int64_t nse, int64_t lanes, void* b, const void* x,
+                                     bool complex = false);
 
 // Queue on `stream` the replacement of every entry of `x` (`lanes` lanes of `n` entries, lane l
 // at l * n) by its difference from x*. Nothing is waited for. Returns the first CUDA error of the
