@@ -310,7 +310,7 @@ class Measurement:
 class Output:
     """A series an experiment produces at given times, for other experiments to be driven by.
 
-    An output is read from the solution as a measurement is, and carries no data and no likelihood. An experiment declares it in `outputs=`; another experiment reads it through a [Link][diff_soup.optimization.inference.Link].
+    An output is read from the solution as a measurement is, and carries no data and no likelihood. An experiment declares it in `outputs=`; another experiment reads it through a [Link][diff_soup.optimization.inference.Link]. The state at one time, `observe=None`, gives another experiment its start.
 
     Args:
         name: The label of the output, unique within an experiment.
@@ -337,18 +337,24 @@ class Output:
         object.__setattr__(self, "observe", _observe_adapter(self.observe))
 
 
+#: The `into=` of a [Link][diff_soup.optimization.inference.Link] that sets the driven experiment's initial state.
+INITIAL_STATE = "initial_state"
+
+
 @dataclasses.dataclass(frozen=True)
 class Link:
-    """A fixed signal of an experiment's model, given its values by another experiment's output.
+    """A fixed signal of an experiment's model, or its initial state, given by another experiment's output.
 
     The driven experiment declares it in `links=`. At every point of a fit the source experiment is solved first, and the values of its output become the values of the signal `into`; the derivative of the driven experiment's residual carries the source's parameters through them. The signal is a function the driven model declares with `spec.function(into, signal, learnable=False)` whose `values` array has one entry per time of the output. Its knots stay as declared, so the caller maps the output's times onto the driven experiment's clock.
 
-    A study with links is fitted on its lanes, `ds.lower(study)` with [TrustRegion][diff_soup.optimization.inference.TrustRegion]. The parameters that move the source's output are shared parameters of the study, declared by every experiment: a model that does not read one declares it inert. A source declares no links itself.
+    With `into="initial_state"` the driven experiment starts from the source's state at the output's one time, read with `observe=None`. The state replaces the leading entries of its `initial_state`, and the entries past it, such as a control's unknowns, stay as given. An experiment that continues another's history is declared this way, so the history is solved once.
+
+    A study with links is fitted on its lanes, `ds.lower(study)` with [TrustRegion][diff_soup.optimization.inference.TrustRegion]. The parameters that move the source's output are read by every experiment it drives: shared parameters of the study, or parameters of a level of the [Hierarchy][diff_soup.optimization.inference.Hierarchy] whose member holds the source and the experiments it drives. A model that does not read one declares it inert. A source declares no links itself.
 
     Args:
         source: The id of the experiment that produces the output.
         output: The name of the source's [Output][diff_soup.optimization.inference.Output].
-        into: The name of the driven model's fixed signal function that takes the output's values.
+        into: The name of the driven model's fixed signal function that takes the output's values, or `"initial_state"` for the driven experiment's initial state.
     """
 
     source: Hashable
@@ -377,6 +383,57 @@ def _signal_values(declaration: Any) -> Any:
     return values
 
 
+def _saved_state_size(model: Any) -> int | None:
+    """The size of the state a model's solution saves; ``None`` if no implicit solver views it.
+
+    A solve may carry unknowns past the saved state, the bordered unknowns of
+    a control.
+    """
+    from diff_soup.problem.implicit import solver_view
+
+    try:
+        return int(solver_view(model).n_u)
+    except TypeError:
+        return None
+
+
+def _check_state_link(named: str, link: Link, output: Output, source: Any, experiment: Any) -> None:
+    """Refuse a link into the initial state that cannot give the driven experiment its start.
+
+    The output is the source's state (``observe=None``) at one time, and the
+    two models save states of one size, which the driven experiment's initial
+    state begins with.
+    """
+    from diff_soup.optimization.inference.fitting.formulation import _initial_state_array
+
+    count = int(np.shape(output.times)[0])
+    if count != 1:
+        raise ValueError(
+            f"{named} to the output {link.output!r} of experiment {link.source!r}, which has "
+            f"{count} times; a start is the state at one time, so declare the output with one."
+        )
+    if not getattr(output.observe, "is_full_state", False):
+        raise ValueError(
+            f"{named} to the output {link.output!r} of experiment {link.source!r}, which reads "
+            "a quantity of the state; a start is the state itself, so declare the output with "
+            "observe=None."
+        )
+    sizes = (_saved_state_size(source.model), _saved_state_size(experiment.model))
+    if None in sizes or sizes[0] != sizes[1]:
+        raise ValueError(
+            f"{named} to the state of experiment {link.source!r}, whose saved state has the "
+            f"size {sizes[0]}, and its own has the size {sizes[1]}; a start links two models "
+            "whose saved states have one size."
+        )
+    given = np.asarray(_initial_state_array(experiment.initial_state))
+    if given.ndim != 1 or given.shape[0] < sizes[1]:
+        raise ValueError(
+            f"{named}, and its initial_state has the shape {given.shape}; give the state its "
+            f"solve starts from, a one-dimensional array of at least {sizes[1]} entries, whose "
+            "leading entries the link replaces."
+        )
+
+
 def _check_links(experiments: tuple, experiment_ids: tuple) -> None:
     """Refuse links that do not fit a study's experiments.
 
@@ -388,7 +445,8 @@ def _check_links(experiments: tuple, experiment_ids: tuple) -> None:
     by_id = dict(zip(experiment_ids, experiments))
     for experiment, experiment_id in zip(experiments, experiment_ids):
         for link in experiment.links:
-            named = f"experiment {experiment_id!r} links its signal {link.into!r}"
+            target = "initial state" if link.into == INITIAL_STATE else f"signal {link.into!r}"
+            named = f"experiment {experiment_id!r} links its {target}"
             if link.source == experiment_id:
                 raise ValueError(
                     f"{named} to its own output; a link reads the output of another experiment "
@@ -412,8 +470,11 @@ def _check_links(experiments: tuple, experiment_ids: tuple) -> None:
                     f"experiment {link.source!r} drives experiment {experiment_id!r} and is "
                     "driven by a link itself; links have one level: a source declares no links."
                 )
-            values = _signal_values(experiment._declarations[link.into])
             count = int(np.shape(output.times)[0])
+            if link.into == INITIAL_STATE:
+                _check_state_link(named, link, output, source, experiment)
+                continue
+            values = _signal_values(experiment._declarations[link.into])
             if values.ndim < 1 or int(values.shape[0]) != count:
                 raise ValueError(
                     f"{named} to the output {link.output!r} of experiment {link.source!r}, which "
@@ -500,6 +561,29 @@ def _checked_members(members: Any) -> dict:
     return dict(members)
 
 
+def _check_linked_start(experiment: Any, declarations: dict) -> None:
+    """Refuse a link into the initial state of an experiment that sets its start another way."""
+    from diff_soup.optimization.inference.fitting.formulation import (
+        ComputedInitialState,
+        LearnedInitialState,
+    )
+
+    declared = declarations.get(INITIAL_STATE)
+    if declared is not None and declared.kind == "function":
+        raise ValueError(
+            f"Link into={INITIAL_STATE!r} sets the experiment's initial state, and the model also "
+            f"declares a function {INITIAL_STATE!r}; rename the function to link into it."
+        )
+    policy = experiment.initial_state
+    if isinstance(policy, (ComputedInitialState, LearnedInitialState)):
+        raise ValueError(
+            f"Link into={INITIAL_STATE!r} sets the experiment's initial state from another "
+            f"experiment's state, and initial_state={type(policy).__name__}(...) sets it too; "
+            "give the state as an array, whose leading entries the link replaces. The "
+            "parameters that set the source's start reach this experiment through the link."
+        )
+
+
 def _checked_links(experiment: Any, model: Any, declarations: dict, t_span: tuple) -> tuple:
     """An experiment's outputs and links, checked against its model; ``(outputs, links)``.
 
@@ -523,7 +607,9 @@ def _checked_links(experiment: Any, model: Any, declarations: dict, t_span: tupl
         raise ValueError(f"Experiment output names must be unique; got {names}.")
     targets = [link.into for link in links]
     if len(set(targets)) != len(targets):
-        raise ValueError(f"Experiment links each fill one signal once; got the signals {targets}.")
+        raise ValueError(
+            f"Experiment links each fill one signal, or the initial state, once; got {targets}."
+        )
     t0, t1 = t_span
     for output in outputs:
         times = np.asarray(output.times)
@@ -531,6 +617,9 @@ def _checked_links(experiment: Any, model: Any, declarations: dict, t_span: tupl
             raise ValueError(f"Output {output.name!r} contains times outside t_span {t_span}.")
     functions = sorted(name for name, handle in declarations.items() if handle.kind == "function")
     for link in links:
+        if link.into == INITIAL_STATE:
+            _check_linked_start(experiment, declarations)
+            continue
         declaration = declarations.get(link.into)
         if declaration is None or declaration.kind != "function":
             raise ValueError(
@@ -583,7 +672,7 @@ class Experiment:
         schedule: An operating protocol the solve follows, a `ds.Schedule`.
         parameters: A mapping from each level of the study's [Hierarchy][diff_soup.optimization.inference.Hierarchy] to this experiment's member of it.
         outputs: A tuple of [Output][diff_soup.optimization.inference.Output] series, with distinct names, that other experiments of a study are driven by.
-        links: A tuple of [Link][diff_soup.optimization.inference.Link], each giving a fixed signal of the model the values of another experiment's output.
+        links: A tuple of [Link][diff_soup.optimization.inference.Link], each giving a fixed signal of the model, or its initial state, the values of another experiment's output.
     """
 
     model: Any

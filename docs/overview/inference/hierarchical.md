@@ -295,6 +295,34 @@ result.experiments["A-potentiostatic"].opt_params
   member of the `nested_at` level, in the order of
   `result.work["inner_members"]`.
 
+## Experiments that continue another
+
+An experiment often starts where another one's history ends, such as a
+hold that follows a charge another experiment records. A
+`ds.optimization.inference.Link` into the initial state solves that
+history once and starts the second experiment from its end.
+
+```python
+end = ds.optimization.inference.Output("end", times=(t_end,))
+charge = ds.optimization.inference.Experiment(..., outputs=(end,), parameters={"history": "h1"}, id="charge")
+start = ds.optimization.inference.Link(source="charge", output="end", into="initial_state")
+hold = ds.optimization.inference.Experiment(..., initial_state=y0, links=(start,), parameters={"history": "h1"}, id="hold")
+```
+
+- The output is the state at one time, so it declares one time and no
+  `observe=`.
+- The state replaces the leading entries of the hold's `initial_state`.
+  Entries past it, such as the unknowns of a control, stay as given.
+- The derivative of the hold's residual reaches the parameters that move
+  the charge's end through the link. Each of them is shared, or sits at a
+  level whose member holds both experiments, here `"history"`.
+- A start the charge computes with
+  `ds.optimization.inference.ComputedInitialState` is fitted this way,
+  its parameters at that level. The hold sets its start through the link
+  alone, and a computed start on it is refused.
+- A study with links is lowered with `ds.lower` and fitted with
+  `TrustRegion()`. Each evaluation solves the charge first, then the hold.
+
 ## Uncertainty across the population
 
 The uncertainty methods of
