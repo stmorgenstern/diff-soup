@@ -1,9 +1,9 @@
 {
   "budgets": {
-    "test_files": 55,
-    "test_functions": 576,
-    "collected_tests": 984,
-    "source_lines": 20971
+    "test_files": 56,
+    "test_functions": 581,
+    "collected_tests": 1000,
+    "source_lines": 21389
   },
   "tier_budgets": {
     "public_api": {
@@ -19,10 +19,10 @@
       "lines": 8829
     },
     "performance_contracts": {
-      "files": 2,
-      "functions": 20,
-      "collected": 24,
-      "lines": 620
+      "files": 3,
+      "functions": 25,
+      "collected": 40,
+      "lines": 785
     },
     "multi_device": {
       "files": 5,
@@ -127,6 +127,7 @@
     "tests/contracts/test_packaging.py",
     "tests/performance_contracts/test_compile_cache.py",
     "tests/performance_contracts/test_batch_lowering.py",
+    "tests/performance_contracts/test_work_counts.py",
     "tests/multi_device/test_sharded_joint.py",
     "tests/multi_device/test_mgmn.py",
     "tests/integration/test_native_backends.py",
@@ -144,7 +145,8 @@
     "tests/multi_device/test_linked_world.py",
     "tests/contracts/test_study_reads.py",
     "tests/multi_device/test_study_reads_world.py",
-    "tests/support/study_reads_world.py"
+    "tests/support/study_reads_world.py",
+    "tests/support/counts.py"
   ],
   "test_files": [
     "tests/public_api/test_recipe_build.py",
@@ -187,6 +189,7 @@
     "tests/contracts/test_packaging.py",
     "tests/performance_contracts/test_compile_cache.py",
     "tests/performance_contracts/test_batch_lowering.py",
+    "tests/performance_contracts/test_work_counts.py",
     "tests/multi_device/test_sharded_joint.py",
     "tests/multi_device/test_mgmn.py",
     "tests/integration/test_native_backends.py",
@@ -359,6 +362,10 @@
     {
       "file": "tests/performance_contracts/test_batch_lowering.py",
       "feature": "Batch lowering: independent paths lower to true batches without lane scans on the public Multishoot and joint paths, a reordered or reloaded cohort reuses every compiled program, the observe mode runs the value program, and a new process loads a study's programs, its observe program included, from the persistent compilation cache, and a program's cache word is its own compile's, not that of the small programs compiled while it is traced"
+    },
+    {
+      "file": "tests/performance_contracts/test_work_counts.py",
+      "feature": "Work counts: per attempted step of a JIDA solve with a fresh matrix every step, assemblies and factorizations of the iteration matrix, plain and with forward derivatives under each derivative-solve choice, for a record alone and a batch of records with different steps; no factored matrix with a zero on its diagonal, no lane of a cuDSS batch factored again alone, and no more conditionals and loop checks in a step than today"
     },
     {
       "file": "tests/multi_device/test_sharded_joint.py",
