@@ -3,7 +3,8 @@
 An experiment may declare outputs ([Output][diff_soup.optimization.inference.Output]),
 series it produces at given times, and another experiment may be driven by one of
 them ([Link][diff_soup.optimization.inference.Link]): the output's values become the
-values of a fixed signal function of the driven model. The lane of a source
+values of a fixed signal function of the driven model, or, for the state at one
+time, the driven experiment's initial state. The lane of a source
 produces its linked outputs with its rows; the lane of a driven experiment takes
 them as numbers ([LinkInputs][diff_soup.optimization.inference.engine._kernel.LinkInputs]).
 
@@ -77,11 +78,13 @@ _KEPT: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
 
 class SignalHandle(NamedTuple):
-    """The signal function a link fills, as ``theta_replace`` reads a handle.
+    """What a link fills: a signal function, as ``theta_replace`` reads a handle, or the start.
 
     Attributes:
-        name: The name of the function in the driven model.
-        kind: Always ``"function"``.
+        name: The name of the function in the driven model, or
+            ``"initial_state"``.
+        kind: ``"function"`` for a signal, ``"state"`` for the driven lane's
+            initial state.
         identity: Unused; present because a handle has one.
     """
 
@@ -122,8 +125,10 @@ class LinkSlot:
     Attributes:
         source: The id of the source lane.
         output: The index of the output among the source's linked outputs.
-        into: The handle of the signal function the link fills.
-        shape: The shape of the signal's values.
+        into: The handle of the signal function the link fills, or of the
+            driven lane's initial state.
+        shape: The shape of the signal's values; for a start, one time of the
+            saved state.
         columns: Per narrow coordinate of the source, its position in the
             driven lane's narrow point; ``0`` where the driven lane does not
             read it.
@@ -250,10 +255,24 @@ class LinkPlan:
 
 
 def _signal_shape(experiment: Any, into: str) -> tuple:
-    """The shape of the values of the signal function ``into`` of an experiment's model."""
-    from diff_soup.optimization.inference.statistics.measurement import _signal_values
+    """The shape of what a link fills: the values of the signal function ``into`` of an
+    experiment's model, or for its initial state one time of its saved state."""
+    from diff_soup.optimization.inference.statistics.measurement import (
+        INITIAL_STATE,
+        _signal_values,
+        _saved_state_size,
+    )
 
+    if into == INITIAL_STATE:
+        return (1, int(_saved_state_size(experiment.model)))
     return tuple(int(size) for size in _signal_values(experiment._declarations[into]).shape)
+
+
+def _handle(into: str) -> SignalHandle:
+    """The handle of what a link fills."""
+    from diff_soup.optimization.inference.statistics.measurement import INITIAL_STATE
+
+    return SignalHandle(into, "state") if into == INITIAL_STATE else SignalHandle(into)
 
 
 def build_link_plan(study: Any, layout: Any, names: Sequence) -> LinkPlan | None:
@@ -338,7 +357,7 @@ def build_link_plan(study: Any, layout: Any, names: Sequence) -> LinkPlan | None
                 LinkSlot(
                     source=names[source],
                     output=produced.index(link.output),
-                    into=SignalHandle(link.into),
+                    into=_handle(link.into),
                     shape=_signal_shape(experiment, link.into),
                     columns=np.asarray([reads.get(int(c), 0) for c in columns], dtype=np.int32),
                     reads=np.asarray([int(c) in reads for c in columns], dtype=bool),
@@ -639,9 +658,10 @@ def evaluate(
                     raise ValueError(
                         f"the output {output.name!r} of experiment {slot.source!r} moves with "
                         f"coordinates that experiment {lane!r} does not read, so its derivative "
-                        "cannot reach them; a link carries the source's shared parameters: give "
-                        "the parameters that move a source's output to the study as shared "
-                        "parameters, declared by every experiment."
+                        "cannot reach them; a link carries the parameters the driven experiment "
+                        "reads: give the parameters that move a source's output to the study as "
+                        "shared parameters, declared by every experiment, or to a level of the "
+                        "hierarchy whose member holds the source and the experiments it drives."
                     )
                 tangent[..., ~slot.reads] = 0.0
                 tangent = tangent.reshape((shape[0],) + slot.shape + (tangent.shape[-1],))

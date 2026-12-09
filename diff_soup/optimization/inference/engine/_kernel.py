@@ -69,7 +69,8 @@ sets the values of its signal to ``values + tangent (x - x0)``, ``x`` the
 entries of its narrow point at the source's coordinates and ``x0`` their value
 at the point: the value is the solve on the source's output, and the one
 ``jax.jacfwd`` of the ``blocks`` mode carries the source's coordinates by the
-chain rule.
+chain rule. A link into a driven lane's initial state sets the leading
+entries of its start, the saved state, the same way.
 """
 
 from __future__ import annotations
@@ -140,7 +141,8 @@ class LaneProgram:
             ``observe(state, t=, theta=)`` reading one saved state; empty for
             a lane that drives none.
         links: Per link of a driven lane, the handle of the signal function
-            whose values the link sets; empty for a lane without links.
+            whose values the link sets, or of its initial state (kind
+            ``"state"``); empty for a lane without links.
         link_coordinates: The trailing coordinates of a driven lane's narrow
             point that only its links read: its source's coordinates its model
             does not declare. Their place in the parameter vector is one past
@@ -383,21 +385,43 @@ def _end_sensitivity(ends: Optional[Array], point: Array) -> Optional[Array]:
     return jnp.zeros(ends.shape + point.shape, dtype=point.dtype)
 
 
-def _with_links(program: LaneProgram, point: Array, lane: LaneInputs, theta: PyTree) -> PyTree:
-    """``theta`` with the values of every linked signal set from the lane's links.
+def _linked(link: LinkInputs, point: Array) -> Array:
+    """A link's values as ``values + tangent (x - x0)``.
 
-    The values are ``values + tangent (x - x0)``, ``x`` the lane's narrow point
-    at the source's coordinates and ``x0`` the same entries held constant: equal
-    to ``values`` at the point, with the derivative ``tangent`` in ``x``.
+    ``x`` is the lane's narrow point at the source's coordinates and ``x0`` the
+    same entries held constant: equal to ``values`` at the point, with the
+    derivative ``tangent`` in ``x``.
     """
+    moved = point[link.columns]
+    step = moved - jax.lax.stop_gradient(moved)
+    return link.values + jnp.tensordot(link.tangent, step, axes=1)
+
+
+def _with_links(program: LaneProgram, point: Array, lane: LaneInputs, theta: PyTree) -> PyTree:
+    """``theta`` with the values of every linked signal set from the lane's links."""
     from diff_soup.problem._registry import theta_replace
 
-    replaced = {}
-    for handle, link in zip(program.links, lane.links):
-        moved = point[link.columns]
-        step = moved - jax.lax.stop_gradient(moved)
-        replaced[handle] = link.values + jnp.tensordot(link.tangent, step, axes=1)
+    replaced = {
+        handle: _linked(link, point)
+        for handle, link in zip(program.links, lane.links)
+        if handle.kind == "function"
+    }
+    if not replaced:
+        return theta
     return theta_replace(theta, replaced, caller="Link")
+
+
+def _linked_start(program: LaneProgram, point: Array, lane: LaneInputs, y0: Array) -> Array:
+    """``y0`` with its leading entries, the saved state, set from a link into the initial state.
+
+    The entries past the saved state keep their values, the guess the solve's
+    consistent start settles. Without such a link ``y0`` is returned as it is.
+    """
+    for handle, link in zip(program.links, lane.links):
+        if handle.kind == "state":
+            state = jnp.reshape(_linked(link, point), (-1,)).astype(y0.dtype)
+            y0 = jnp.reshape(y0, (-1,)).at[: state.shape[0]].set(state).reshape(jnp.shape(y0))
+    return y0
 
 
 def _readouts(program: LaneProgram, lane: LaneInputs) -> list:
@@ -491,7 +515,8 @@ def _solve_lane(program: LaneProgram, point: Array, lane: LaneInputs) -> tuple:
     with the kind ``max_steps``.
 
     A driven lane's linked signals take their values from its links
-    (``_with_links``) before the solve. A source lane reads each output at its
+    (``_with_links``) before the solve, and a link into its initial state sets
+    the saved part of its start (``_linked_start``). A source lane reads each output at its
     times from the same solution as its streams; an output time the solve did
     not reach, or an output that is not finite, fails the lane.
 
@@ -521,6 +546,8 @@ def _solve_lane(program: LaneProgram, point: Array, lane: LaneInputs) -> tuple:
     if program.links:
         theta = _with_links(program, point, lane, theta)
     y0 = lane.y0 if program.initial is None else program.initial(theta, lane.y0)
+    if program.links:
+        y0 = _linked_start(program, point, lane, y0)
     try:
         n_u = int(solver_view(program.problem).n_u)
     except TypeError:

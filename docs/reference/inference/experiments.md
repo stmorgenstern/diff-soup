@@ -13,6 +13,14 @@ parameters](../../overview/inference/fitting.md).
     options:
       members: false
 
+::: diff_soup.optimization.inference.Output
+    options:
+      members: false
+
+::: diff_soup.optimization.inference.Link
+    options:
+      members: false
+
 ::: diff_soup.optimization.inference.Study
     options:
       members: false

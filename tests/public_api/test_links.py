@@ -8,6 +8,11 @@ by the chain rule. Each claim holds for the study whose driven model declares th
 source's rate as an inert placeholder and for the study of ``reads="declared"``
 whose driven model does not declare it: there the link adds the rate to the
 driven lanes' narrow points.
+
+A link into a driven experiment's initial state starts it from the source's state
+at one time: each history, from its fitted start, is solved once, and its
+continuation starts where it ends, its derivative in that start carried through
+the link.
 """
 
 from __future__ import annotations
@@ -23,12 +28,18 @@ from diff_soup.optimization import inference as inf
 from tests.support.links import (
     LINK_TIMES,
     START,
+    STARTS,
+    STARTS_POINT,
     TRUE_POINT,
+    continuation_experiment,
     driven_alone,
     driven_experiment,
+    history_experiment,
     linked_recipes,
+    linked_starts,
     linked_study,
     source_experiment,
+    starts_study,
 )
 
 #: The point every derivative check is made at, away from the truth.
@@ -255,3 +266,143 @@ def test_a_source_moved_by_a_parameter_its_driven_lanes_do_not_read_is_refused(r
     study = ds.lower(inf.Study(linked_study(recipes).experiments, parameters=hierarchy))
     with pytest.raises(ValueError, match="does not read"):
         study.gauss_newton_fn(POINT)
+
+
+#: The point the derivative checks of linked starts are made at, away from the truth.
+STARTS_AT = np.asarray([0.6, 1.1, 1.2, 0.9])
+
+
+@pytest.fixture(scope="module")
+def starts():
+    return linked_starts("public_starts")
+
+
+@pytest.fixture(scope="module")
+def started(starts):
+    """The study of the histories and their continuations, lowered once."""
+    study = ds.lower(starts_study(starts))
+    study.prepare(modes=("value", "blocks", "gradient"))
+    return study
+
+
+def test_a_linked_start_continues_its_history_where_it_ends(starts, started):
+    """Each history's output is its state at its end, and its continuation starts from it: at
+    the true point every lane fits its exact data, and at another point the continuation's
+    cost and gradient in its own rate equal those of the continuation alone, started from
+    that state."""
+    exact = started.value_and_gradient(STARTS_POINT).results
+    results = started.value_and_gradient(STARTS_AT).results
+    end = np.asarray(results.outputs["h1"][0][0])
+    position = results.lane_ids.index("h1 continued")
+    alone = continuation_experiment(starts, "h1", links=(), parameters=None, initial_state=end)
+    shared = ds.ParameterSet(shared=(starts.a, starts.b, starts.c))
+    study = ds.lower(inf.Study((alone,), parameters=shared))
+    study.prepare(modes=("gradient",))
+    other = study.value_and_gradient(STARTS_AT[[0, 1, 2]]).results
+    # measured 3.8e-10 relative (the solver's rtol is 1e-10), CPU workstation 2026-12-09,
+    # pytest tests/public_api/test_links.py
+    np.testing.assert_allclose(end, [STARTS_AT[2] * np.exp(-STARTS_AT[0])], rtol=1e-8)
+    # measured 4.2e-15, CPU workstation 2026-12-09, pytest tests/public_api/test_links.py
+    np.testing.assert_allclose(exact.cost, 0.0, atol=1e-12)
+    linked = (results.cost[0, position], results.gradient[0, position, 1])
+    # measured 9.2e-11 relative (the cost), CPU workstation 2026-12-09, pytest
+    # tests/public_api/test_links.py
+    np.testing.assert_allclose(linked, (other.cost[0, 0], other.gradient[0, 0, 1]), rtol=1e-8)
+
+
+def test_the_gradient_of_linked_starts_matches_central_differences(started):
+    """The blocks gradient carries a history's rate and its fitted start into its continuation
+    through the link: it matches the five-point central difference of the value cost in every
+    column, and the gradient mode equals it."""
+    _, gradient, _, failed = started.gauss_newton_fn(STARTS_AT)
+    step = 1e-3
+    eye = np.eye(STARTS_AT.size)
+    shifts = np.concatenate([STARTS_AT + step * eye, STARTS_AT - step * eye])
+    shifts = np.concatenate([shifts, STARTS_AT + 2 * step * eye, STARTS_AT - 2 * step * eye])
+    reference = _five_point(started.value_and_gradient(shifts).values, step)
+    reverse = started.value_and_gradient(STARTS_AT).gradients[0]
+    assert failed == 0
+    # measured 2.3e-8 relative (the start of h1), CPU workstation 2026-12-09, pytest
+    # tests/public_api/test_links.py
+    np.testing.assert_allclose(np.asarray(gradient), reference, rtol=1e-6, atol=1e-6)
+    np.testing.assert_array_equal(np.asarray(reverse), np.asarray(gradient))
+
+
+@pytest.mark.parametrize("nested_at", [None, "history"], ids=["joint", "nested"])
+def test_trust_region_fits_recover_the_rates_and_the_starts_of_linked_histories(
+    started, nested_at
+):
+    """From a wrong start, the joint and the nested TrustRegion fits of exact data recover the
+    two rates and the start of each history, which its continuation sees only through the
+    link."""
+    fit = inf.optsolve(
+        started.with_start(np.asarray([0.5, 0.9, 1.0, 1.0])),
+        inf.TrustRegion(max_steps=40, nested_at=nested_at),
+        diagnostics=False,
+    )
+    # measured 1.5e-9 relative (joint and nested), CPU workstation 2026-12-09, pytest
+    # tests/public_api/test_links.py
+    np.testing.assert_allclose(np.asarray(fit.params), STARTS_POINT, rtol=1e-6)
+
+
+def _start_output(**output):
+    def change(experiments):
+        given = {"times": np.asarray([1.0])} | output
+        experiments[0] = dataclasses.replace(experiments[0], outputs=(inf.Output("end", **given),))
+
+    return change
+
+
+def _wider(starts):
+    def change(experiments):
+        spec = ds.problem("public_starts_wider")
+        spec.domain("line", ds.domains.cartesian_grid_1d(2, 0.0, 1.0, method="fvm"))
+        for name in ("a", "b", "c"):
+            spec.param(name, value=0.5, learnable=True)
+        spec.field("u", mass="differential", scale=1.0, init=lambda x: jnp.ones_like(x))
+
+        @spec.equation(writes="u", reads=("u",))
+        def decay(q):
+            return -q.p.b * q.u
+
+        experiments[1] = continuation_experiment(
+            starts, "h1", model=spec.build(), initial_state=spec.assemble_state({})
+        )
+
+    return change
+
+
+@pytest.mark.parametrize(
+    ("change", "match"),
+    [
+        (_start_output(times=np.asarray([0.5, 1.0])), "has 2 times"),
+        (_start_output(observe=lambda state: 2.0 * state), "observe=None"),
+        ("wider", "has the size 1, and its own has the size 2"),
+    ],
+    ids=["two-times", "a-readout", "state-size"],
+)
+def test_a_study_refuses_a_linked_start_that_is_not_the_source_state(starts, change, match):
+    """Study refuses a link into the initial state from an output of more than one time, from
+    an output that reads a quantity of the state, and between models whose saved states differ
+    in size."""
+    change = _wider(starts) if change == "wider" else change
+    experiments = list(starts_study(starts).experiments)
+    change(experiments)
+    with pytest.raises(ValueError, match=match):
+        inf.Study(tuple(experiments), parameters=starts_study(starts).parameters)
+
+
+def test_an_experiment_refuses_a_linked_start_it_also_computes(starts):
+    """A start computed from the parameters is refused with a link into the initial state."""
+    computed = history_experiment(starts, "h1").initial_state
+    with pytest.raises(ValueError, match="sets it too"):
+        continuation_experiment(starts, "h1", initial_state=computed)
+
+
+def test_a_start_its_continuation_does_not_read_is_refused(starts):
+    """With each history's start one per experiment, the history's end moves with a coordinate
+    its continuation does not read: the blocks request refuses it and names the level that
+    works."""
+    study = ds.lower(starts_study(starts, level="experiment"))
+    with pytest.raises(ValueError, match="whose member holds the source"):
+        study.gauss_newton_fn(np.asarray([0.6, 1.1, 1.2, 1.3, 0.9, 1.0]))
