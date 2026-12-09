@@ -378,6 +378,48 @@ def test_a_lane_with_the_pivot_spread_of_cell_28_stays_in_the_batch(layout):
 
 
 @cudss_only
+@pytest.mark.parametrize("layout", ["stacked", "uniform"])
+def test_a_long_lane_is_settled_by_its_rows_in_every_block_of_the_status_check(layout):
+    """Lanes of 1,500 rows, which the status check measures in several blocks of rows: two
+    tridiagonal blocks of 750 rows, with the spread of cell 28's scales on two lanes. The lane
+    whose zero row (1,100) lies in a late block of the check is factored again alone, to
+    SINGULAR; the others stay in the batch and each solution has a backward error of a few
+    roundoffs of its terms."""
+    backend = CuDSS()
+    n, half = 1500, 750
+    pairs = [
+        (i, j) for i in range(n) for j in (i - 1, i, i + 1) if 0 <= j < n and i // half == j // half
+    ]
+    rows, cols = (np.asarray(axis, np.int32) for axis in zip(*pairs))
+    topology = SparseTopology(rows=rows, cols=cols, n_dofs=n)
+    values = np.random.default_rng(11).uniform(-1, 1, rows.size) + np.where(rows == cols, 4.0, 0.0)
+    spread = _CELL28_ROWS[rows % 8] * _CELL28_COLUMNS[cols % 8]
+    singular = np.where(rows == 1100, 0.0, values)
+    lanes = jnp.asarray(np.stack([values * spread, singular, 1.3 * values, 0.7 * values * spread]))
+    truth = 1.0 + np.arange(n) / 8.0
+    rhs = jnp.stack([_matrix(topology, lane) @ truth for lane in lanes])
+    analysis = analyze(topology, backend=backend, options={"batch_layout": layout})
+    with SolveContext(f"long-lanes-{layout}") as ctx:
+        program = jax.jit(
+            jax.vmap(lambda v, b: solve_checked(factor(analysis, v, ctx=ctx), b)[::2])
+        )
+        (x, report), counts = _steady(backend, program, lanes, rhs)
+    assert counts["lane_rescues"] == 1
+    assert np.asarray(report.status).tolist() == [
+        SolveStatus.SUCCESS,
+        SolveStatus.SINGULAR,
+        SolveStatus.SUCCESS,
+        SolveStatus.SUCCESS,
+    ]
+    for k in (0, 2, 3):
+        a, b, xk = _matrix(topology, lanes[k]), np.asarray(rhs[k]), np.asarray(x[k])
+        terms = np.hypot(np.linalg.norm(np.abs(a) @ np.abs(xk)), np.linalg.norm(b))
+        # measured 9.2e-17 at most (lanes 0, 2, 3, both layouts, base and split check), RTX 4070 Ti,
+        # 2026-12-09, per-card/work/long_lane_measure.py
+        assert np.linalg.norm(a @ xk - b) <= 1e-15 * terms
+
+
+@cudss_only
 @pytest.mark.parametrize("option", ["deterministic", "hybrid_memory"])
 def test_a_native_batch_runs_lane_by_lane_where_the_uniform_batch_refuses_the_mode(option):
     """cuDSS's uniform batch refuses deterministic and hybrid memory modes, so a batch of such an

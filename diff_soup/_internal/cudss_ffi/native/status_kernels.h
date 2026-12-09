@@ -90,8 +90,10 @@ cudaError_t QueueProbeRightHandSides(cudaStream_t stream, bool f64, const int32_
 // scaled inversely). Residuals and sizes are formed in float64 (complex128) whatever the
 // factor's precision; complex entries take moduli, and the error is written to the real part
 // with a zero imaginary part. A lane with a non-finite residual or size gets nan, a lane whose
-// terms are all zero gets zero (an infinity if its residual is not). Nothing is waited for.
-// Returns the first CUDA error of the queued work.
+// terms are all zero gets zero (an infinity if its residual is not). A lane of more than 256 rows
+// is measured by several blocks, whose sums are added in a fixed order: the error has the same
+// bits from run to run and on any card, and differs from a one-block measurement only by the
+// rounding of that order. Nothing is waited for. Returns the first CUDA error of the queued work.
 cudaError_t QueueProbeBackwardErrors(cudaStream_t stream, bool f64, const int32_t* offsets,
                                      const int32_t* columns, const void* values, int64_t n,
                                      int64_t nse, int64_t lanes, void* b, const void* x,
