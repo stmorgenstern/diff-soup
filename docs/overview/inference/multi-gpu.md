@@ -37,14 +37,19 @@ result = ds.optimization.optsolve(lowered, ds.optimization.inference.TrustRegion
   default `None` runs on one device.
 - `ds.optimization.inference.TrustRegion` drives a study split across devices ([run
   the fit](hierarchical.md#run-the-fit)).
-- `balance_steps=` on the layout moves experiments between devices when
-  one device holds several and their step counts differ. The default
-  enables it whenever a device holds more than one experiment, and
-  `False` keeps the initial assignment.
+- `balance_steps=True` on the layout moves experiments between devices
+  when one device holds several and their step counts differ. The
+  default `False` keeps the initial assignment.
 
 Use data parallelism when every batch fits on one GPU and there are at
 least as many batches as devices. It costs no communication inside a
 solve.
+
+A `data` axis over several GPUs of one process needs a linear solver
+whose factors are JAX arrays. cuDSS, KLU and SuperLU keep their factors
+outside JAX, and a study that uses them is refused on such a mesh. Run
+it with one process per GPU instead
+([several processes](#several-processes-and-nodes)).
 
 ## Model parallelism
 
@@ -128,6 +133,10 @@ with ds.distributed.run(study) as lowered:
   every process runs all of it.
 - A `Measurement` whose `values` is a function is loaded on the process
   that owns its experiment ([declare the data](fitting.md#declare-the-data)).
+- The processes are balanced by a modelled cost of each experiment, its
+  state size times its saved frames, unless `measured=` gives the
+  seconds each took ([place the experiments](cohorts.md#place-the-experiments)).
+  Give `measured=` when an experiment runs long before few saved frames.
 
 ## Checkpointing
 
