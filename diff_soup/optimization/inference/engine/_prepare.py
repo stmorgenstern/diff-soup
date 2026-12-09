@@ -127,10 +127,11 @@ class ProgramRecord:
             outputs share with its arguments. ``None`` when the backend gives no
             memory analysis.
         cache: ``"hit"`` when JAX's persistent compilation cache served the
-            compile, ``"miss"`` when the cache was asked and did not, ``"off"``
-            when the cache is disabled or has no directory, ``"reused"`` when
-            the program was compiled before this call, for this study or
-            another one in the process.
+            compile of the program, ``"miss"`` when the cache was asked and the
+            program was compiled, ``"off"`` when the cache is disabled or has no
+            directory, ``"reused"`` when the program was compiled before this
+            call, for this study or another one in the process. The small
+            programs JAX compiles while the program is traced do not count.
         fingerprint: The SHA-256 of the lowered text, in hexadecimal; equal
             programs have equal fingerprints in every process.
         rank: The process that prepared the program: 0 in a run of one
@@ -372,7 +373,7 @@ def _device_bytes(compiled: Compiled) -> int | None:
 
 
 class _CacheRequests:
-    """Counts the persistent-cache requests and hits JAX reports."""
+    """Counts the persistent-cache requests and hits JAX reports while one program is compiled."""
 
     def __init__(self) -> None:
         self.requests = 0
@@ -386,11 +387,14 @@ class _CacheRequests:
 
     @property
     def word(self) -> str:
-        # JAX asks its cache even when no cache directory is set, so nothing can be stored
-        # or loaded; that is reported as off.
-        if self.hits:
-            return HIT
-        return MISS if self.requests and jax.config.jax_compilation_cache_dir else OFF
+        """``"hit"`` when every request was served from the cache, ``"miss"`` when one was compiled.
+
+        JAX asks its cache even when no cache directory is set, so nothing can be stored or
+        loaded; that, and a compile that asked nothing, is reported as off.
+        """
+        if not self.requests or not jax.config.jax_compilation_cache_dir:
+            return OFF
+        return HIT if self.hits == self.requests else MISS
 
 
 @contextlib.contextmanager
@@ -596,18 +600,20 @@ def compile_program(
             fits.
     """
     resident = _resident_bytes()
+    start = time.perf_counter()
+    points, inputs = _first_call(lanes, entry, key.chunk)
+    kernel = placed_kernel(entry.program, key.mode, lanes.plan.mesh)
+    traced = kernel.trace(points, inputs, *_kept_jacobians(lanes, entry, key))
+    traced_at = time.perf_counter()
+    lowered = traced.lower()
+    fingerprint = hashlib.sha256(lowered.as_text().encode("utf-8")).hexdigest()
+    lowered_at = time.perf_counter()
+    # Only the program's own compile decides its cache word: a model may compile small
+    # programs of its own while it is traced, and those find the cache when the program does not.
     with _cache_requests() as cache:
-        start = time.perf_counter()
-        points, inputs = _first_call(lanes, entry, key.chunk)
-        kernel = placed_kernel(entry.program, key.mode, lanes.plan.mesh)
-        traced = kernel.trace(points, inputs, *_kept_jacobians(lanes, entry, key))
-        traced_at = time.perf_counter()
-        lowered = traced.lower()
-        fingerprint = hashlib.sha256(lowered.as_text().encode("utf-8")).hexdigest()
-        lowered_at = time.perf_counter()
         compiled = lowered.compile()
-        needs = _device_bytes(compiled)
-        compiled_at = time.perf_counter()
+    needs = _device_bytes(compiled)
+    compiled_at = time.perf_counter()
     device = lanes.plan.device
     budget = memory_budget(device, budget_share)
     if budget is not None and needs is not None and needs > budget:

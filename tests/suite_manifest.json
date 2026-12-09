@@ -1,9 +1,9 @@
 {
   "budgets": {
     "test_files": 55,
-    "test_functions": 555,
-    "collected_tests": 957,
-    "source_lines": 20095
+    "test_functions": 556,
+    "collected_tests": 958,
+    "source_lines": 20132
   },
   "tier_budgets": {
     "public_api": {
@@ -20,9 +20,9 @@
     },
     "performance_contracts": {
       "files": 2,
-      "functions": 18,
-      "collected": 22,
-      "lines": 538
+      "functions": 19,
+      "collected": 23,
+      "lines": 575
     },
     "multi_device": {
       "files": 5,
@@ -362,7 +362,7 @@
     },
     {
       "file": "tests/performance_contracts/test_batch_lowering.py",
-      "feature": "Batch lowering: independent paths lower to true batches without lane scans on the public Multishoot and joint paths, a reordered or reloaded cohort reuses every compiled program, the observe mode runs the value program, and a new process loads a study's programs, its observe program included, from the persistent compilation cache"
+      "feature": "Batch lowering: independent paths lower to true batches without lane scans on the public Multishoot and joint paths, a reordered or reloaded cohort reuses every compiled program, the observe mode runs the value program, and a new process loads a study's programs, its observe program included, from the persistent compilation cache, and a program's cache word is its own compile's, not that of the small programs compiled while it is traced"
     },
     {
       "file": "tests/multi_device/test_sharded_joint.py",

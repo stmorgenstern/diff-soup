@@ -102,32 +102,35 @@ print("REPORT " + json.dumps({record.mode: record.cache for record in report.rec
 """
 
 
-@pytest.fixture(scope="module")
-def restarts(tmp_path_factory):
-    """Three processes on one persistent cache: value first, then value again, then observe."""
+def _report(worker: str, cache: Path, *args: str) -> dict:
+    """Run ``worker`` in a new process on the persistent cache ``cache`` and return its report."""
     env = {key: value for key, value in os.environ.items() if "proxy" not in key.lower()}
     env.update(
         JAX_PLATFORMS="cpu",
         OMP_NUM_THREADS="1",
         JAX_ENABLE_X64="1",
-        JAX_COMPILATION_CACHE_DIR=str(tmp_path_factory.mktemp("jax-cache")),
+        JAX_COMPILATION_CACHE_DIR=str(cache),
         JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS="0",
         JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES="-1",
     )
-    reports = []
-    for modes in ("value", "value", "observe"):
-        run = subprocess.run(
-            [sys.executable, "-c", _PREPARE_WORKER, modes],
-            cwd=Path(__file__).resolve().parents[2],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=110,
-        )
-        assert run.returncode == 0, run.stderr[-4000:]
-        line = next(item for item in run.stdout.splitlines() if item.startswith("REPORT "))
-        reports.append(json.loads(line.removeprefix("REPORT ")))
-    return reports
+    run = subprocess.run(
+        [sys.executable, "-c", worker, *args],
+        cwd=Path(__file__).resolve().parents[2],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=110,
+    )
+    assert run.returncode == 0, run.stderr[-4000:]
+    line = next(item for item in run.stdout.splitlines() if item.startswith("REPORT "))
+    return json.loads(line.removeprefix("REPORT "))
+
+
+@pytest.fixture(scope="module")
+def restarts(tmp_path_factory):
+    """Three processes on one persistent cache: value first, then value again, then observe."""
+    cache = tmp_path_factory.mktemp("jax-cache")
+    return [_report(_PREPARE_WORKER, cache, modes) for modes in ("value", "value", "observe")]
 
 
 def test_a_second_process_loads_the_programs_of_a_study_from_the_persistent_cache(restarts):
@@ -139,3 +142,37 @@ def test_a_second_process_loads_the_programs_of_a_study_from_the_persistent_cach
 def test_a_new_process_finds_its_observe_program_under_the_value_program(restarts):
     """A process that only predicts loads the program a fit's value mode wrote."""
     assert restarts[2] == {"observe": "hit"}
+
+
+#: One process: lower a decay study whose observation compiles a small program of its own while
+#: it is traced, as a model that computes a constant at trace time does, and print the cache word.
+_TRACE_COMPILES_WORKER = r"""
+import json
+
+import jax
+import jax.numpy as jnp
+
+import diff_soup as ds
+from diff_soup.optimization import inference as inf
+from tests.support.inference import decay_recipe, decay_values, mean_measurement, solver
+
+def observe(state):
+    with jax.ensure_compile_time_eval():
+        one = jnp.sum(jnp.cos(jnp.zeros((3,)))) / 3.0
+    return one * jnp.mean(state)
+
+decay = decay_recipe("batch_lowering_trace_compiles")
+measured = mean_measurement(decay_values(), observe=observe)
+experiment = inf.Experiment(model=decay.model, solver=solver(), t_span=(0.0, 1.0),
+                            initial_state=decay.initial_state, measurements=(measured,), id="decay")
+report = ds.lower(inf.Study([experiment], parameters=ds.ParameterSet(shared=(decay.rate,)))).prepare(
+    modes=("value",)
+)
+print("REPORT " + json.dumps({record.mode: record.cache for record in report.records}))
+"""
+
+
+def test_a_program_compiled_while_its_trace_finds_small_programs_on_disk_is_a_miss(tmp_path):
+    """The cache word is the program's own: "miss" when it was compiled, "hit" when it was loaded."""
+    words = [_report(_TRACE_COMPILES_WORKER, tmp_path) for _ in range(2)]
+    assert words == [{"value": "miss"}, {"value": "hit"}]
