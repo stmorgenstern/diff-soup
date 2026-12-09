@@ -791,6 +791,10 @@ def _parse_options(options: tuple, layout: Layout) -> dict[str, Any]:
         raise ConfigurationError(
             f"cuDSS option zero_fill must be None, True or False; got {zero_fill!r}."
         )
+    # cuDSS 1.0.0.35 itself takes 0 to 256 (cudssConfigSet). On a B200 it logs emulation as
+    # enabled (4 to 9 slices for 24 to 64 bits) but ran no integer kernel, at unchanged speed, on
+    # 6,500- and 25,658-row matrices of banded blocks joined by a border of about 100 rows, whose
+    # factorization has no dense products (measured 2026-12-09).
     bits = opts.get("emulation_mantissa_bits")
     if bits is not None and (not _is_int(bits) or not 1 <= int(bits) <= 64):
         raise ConfigurationError(

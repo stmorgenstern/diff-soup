@@ -6,6 +6,10 @@
 
 - Under `vmap`, the records of a scheduled study now go through their segments each at its own pace: `ds.solve_schedule(pause_every=n)` pauses a segment's solve every `n` attempts and resumes it, so a record goes on to its next segment when its own segment ends instead of waiting for the others. The lowered study passes `pause_every=100` when it solves several records together, and none for a record alone, which gains nothing from pausing. `solve_schedule` does not pause by default. Thirteen records on a workstation GPU: 342.7 s to 244.9 s.
 
+### Other
+
+- `CuDSS(emulation_mantissa_bits=...)` now documents what it does: cuDSS computes the dense products of a float64 factorization on integer tensor cores, so it can speed up only a factorization with large dense blocks; solves stay in float64, and a badly scaled matrix can need more bits.
+
 ## 1.2.0 (2026-11-11)
 
 Sparsity read from the equations, compiled constrained optimization in `ds.optimization`, and control problems in `ds.optimization.control`, with complex linear solves on every exact backend, a public schedule solve, and fixes to JIDA and consistent initialization.

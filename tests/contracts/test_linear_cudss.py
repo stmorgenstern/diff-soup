@@ -644,6 +644,23 @@ def test_a_cudss_setting_wins_over_the_layout_and_an_explicit_option_over_the_se
     assert analysis.backend_analysis == parsed
 
 
+@pytest.mark.parametrize(
+    "bits,native", [(None, 0), (1, 1), (64, 64), (0, None), (65, None), (40.0, None), (True, None)]
+)
+def test_emulation_mantissa_bits_reaches_the_native_analysis_or_is_refused(bits, native):
+    """cuDSS's option parse passes ``emulation_mantissa_bits`` from 1 to 64 to the native
+    analysis as given, and 0 (emulation off) when it is left out; zero, a count above 64, a
+    float and a bool are refused naming the option."""
+    from diff_soup.linear._cudss._contract import _parse_options
+
+    options = () if bits is None else (("emulation_mantissa_bits", bits),)
+    if native is None:
+        with pytest.raises(ds.ConfigurationError, match="emulation_mantissa_bits"):
+            _parse_options(options, ds.Layout())
+    else:
+        assert _parse_options(options, ds.Layout())["emulation_mantissa_bits"] == native
+
+
 def _grid(side=8):
     """The 7-point Laplacian of a ``side``-cubed grid, which nested dissection and minimum
     degree order with different fill."""
