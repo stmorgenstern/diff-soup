@@ -72,7 +72,7 @@ from diff_soup.timestepping.vsvo.common.linear_ops import (
     refactor_held,
 )
 from diff_soup.utils import safe_div, safe_power
-from diff_soup.utils.lanes import live_lane_cond
+from diff_soup.utils.lanes import lane_cond, live_lane_cond
 from diff_soup.utils.weights import wrms_norm
 
 from .state import DIRECT_TEST_TOL, NEWTON_CONV_COEFF
@@ -1276,7 +1276,9 @@ def ida_corrector_root(
         Under the strict at-root predicate, evaluates the split partials at
         the accepted root and recomposes ``A(cj) = F_y + cj * F_ydot`` at the
         step's leading coefficient. A failed predicate executes no partials
-        sweep. The offering is assembled inside the
+        sweep; under ``vmap`` the sweep runs only when some lane's predicate
+        holds, so a batch evaluates no partials that no lane consumes. The
+        offering is assembled inside the
         derivative rule from the ``aux`` the primal already returned, so no
         second corrector run is needed to source it. It supplies only the
         sensitivity solve's matrix VALUE for a first derivative — the matrix's
@@ -1286,11 +1288,12 @@ def ida_corrector_root(
         prec_rung = primal_args[5]
         root_ok = _ida_root_success(aux, prec_rung, detect_precision)
         zeros = problem.zero_state_partials(aux.yy.dtype)
-        fy_saved, fydot_saved = jax.lax.cond(
+        fy_saved, fydot_saved = lane_cond(
             root_ok,
             lambda _op: problem.state_partials(t, aux.yy, aux.yp, theta, control=control),
             lambda _op: zeros,
             None,
+            false_is_free=True,
         )
         return problem.iteration_matrix_offering(
             fy_saved,
