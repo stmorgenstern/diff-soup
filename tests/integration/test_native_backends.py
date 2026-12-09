@@ -329,10 +329,16 @@ def _cahn_hilliard(dae):
 @pytest.mark.parametrize("engine", ["JNDF", "JBDF", "JIDA"])
 def test_cudss_engines_factor_once_per_setup_and_replay_exactly(engine, dae):
     """Every corrector setup of a steady forward solve refactors the shared storage in place
-    (or finds its matrix held), nothing is rebuilt and no slot is added; a checkpointed
-    reverse pass rebuilds nothing, runs no new analysis, solves each attempted step's cotangent
-    in transpose mode (on a differential problem by one factorization per step and no other)
-    and equals the forward-mode derivative to rounding."""
+    (or finds its matrix held), except an execution's first touch of the storage that another
+    execution factored, which factors it in full after a new analysis (cuDSS's matching runs on
+    this general matrix); nothing is rebuilt and no slot is added. A checkpointed reverse pass
+    rebuilds nothing, analyses only at that first touch, solves each attempted step's cotangent
+    in transpose mode (on a differential problem by one factorization per step and no other but
+    the first touch's) and equals the forward-mode derivative to rounding.
+
+    The first touch factors afresh so that an execution inherits no pivot order, matching or
+    scaling from another and a program run twice gives one answer. Before that rule the first
+    touch refactored on the factor the earlier execution left, so every setup refactored."""
     from diff_soup.linear import CuDSS
 
     problem, initial, weights = _cahn_hilliard(dae)
@@ -346,12 +352,16 @@ def test_cudss_engines_factor_once_per_setup_and_replay_exactly(engine, dae):
         return ds.pdesolve(problem, solver, span, initial(th), theta=th, max_steps=2000)
 
     def counted(program, *args):
-        jax.block_until_ready(program(*args))
+        """The program's output and counters on its second execution, and its first's counters."""
         before = CuDSS.contract_stats()
+        jax.block_until_ready(program(*args))
+        first = CuDSS.contract_stats()
         out = jax.block_until_ready(program(*args))
-        return out, {k: v - before[k] for k, v in CuDSS.contract_stats().items()}
+        after = CuDSS.contract_stats()
+        second = {k: after[k] - first[k] for k in after}
+        return out, second, {k: first[k] - before[k] for k in first}
 
-    (_, setups, attempts), delta = counted(
+    (_, setups, attempts), delta, first = counted(
         jax.jit(
             lambda th: (lambda s: (s.ys[-1], s.stats.factorizations, s.stats.trial_steps))(
                 solve(th)
@@ -360,13 +370,27 @@ def test_cudss_engines_factor_once_per_setup_and_replay_exactly(engine, dae):
         theta,
     )
     assert int(setups) > 2
-    assert delta["refactorizations"] + delta["storage_asks_unchanged"] == int(setups)
+    # The corrector holds its matrix in one slot of shared storage (one float64 rung, one lane)
+    # and each counted execution is its program's second, so its first setup finds the slot
+    # last factored by another execution: one first touch per counted execution (229cf5a; on
+    # eaab708 it refactored on that execution's factor). measured on the RTX 4070 Ti, cuDSS
+    # 1.0.0.35, 2026-12-08, second execution: JNDF, JBDF and JIDA refactor 49 of 50, 54 of 56
+    # (one held) and 29 of 30 setups on the differential rows, 28 of 29, 26 of 27 and 21 of 22
+    # on the dae rows, each with one full factorization and one analysis at the first touch
+    # (5 full on the dae rows of JNDF and JBDF, whose consistent initialization factors its
+    # algebraic block 4 times in every execution); on eaab708 every setup refactored (50, 55
+    # and one held, 30, 29, 27, 22) with no analysis. The first execution, which fills the slot
+    # or finds another program's factor there, factors in full as often as the second.
+    touch = 1
+    assert delta["refactorizations"] + delta["storage_asks_unchanged"] == int(setups) - touch
+    assert delta["cold_analyses"] + delta["seeded_analyses"] == touch
+    assert delta["factorizations"] == first["factorizations"]
     assert (delta["rebuilds"], delta["live_slots"]) == (0, 0)
 
     def loss(th, adjoint):
         return jnp.sum(weights * solve(th, adjoint).ys[-1])
 
-    reverse, delta = counted(
+    reverse, delta, _ = counted(
         jax.jit(jax.grad(lambda th: loss(th, ds.CheckpointAdjoint(checkpoints=3)))), theta
     )
     tangent = jax.jit(jax.jacfwd(lambda th: loss(th, ds.ForwardAdjoint())))(theta)
@@ -374,11 +398,13 @@ def test_cudss_engines_factor_once_per_setup_and_replay_exactly(engine, dae):
     # against the forward-mode derivative to rounding
     np.testing.assert_allclose(reverse, tangent, rtol=1e-8)
     assert delta["rebuilds"] == 0
-    # measured per pullback on an RTX 4070 Ti, cuDSS 1.0: one factorization and one solve in
-    # transpose mode per attempted step on the differential rows (JNDF 331, JBDF 424, JIDA
-    # 462); the dae rows solve 132, 138 and 145 times in transpose mode for 130, 137 and 144
-    # attempts and factor 144, 143 and 146 times, the derivative of the start included
+    # measured per pullback on the RTX 4070 Ti, cuDSS 1.0.0.35, 2026-12-08: one factorization
+    # and one solve in transpose mode per attempted step on the differential rows (JNDF 331,
+    # JBDF 424, JIDA 460), plus the forward sweep's first touch of the storage (332, 425 and
+    # 461 factorizations, one analysis; 331, 424, 460 and none on eaab708); the dae rows solve
+    # 132, 138 and 137 times in transpose mode for 130, 137 and 136 attempts and factor 145,
+    # 144 and 139 times (144, 143, 138 on eaab708), the start and its derivative included
     assert delta["transposed_solves"] >= int(attempts)
     if not dae:
-        assert delta["factorizations"] == delta["transposed_solves"] == int(attempts)
-    assert delta["cold_analyses"] + delta["seeded_analyses"] == 0
+        assert delta["factorizations"] - touch == delta["transposed_solves"] == int(attempts)
+    assert delta["cold_analyses"] + delta["seeded_analyses"] == touch
