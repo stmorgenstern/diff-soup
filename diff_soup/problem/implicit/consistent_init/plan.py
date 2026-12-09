@@ -342,17 +342,50 @@ class ConsistentInitPlan:
         topology = self.k_topology if self.route == "joint" else self.reduced_topology
         if self.plan.mode != "sparse":
             topology = SparseTopology.full(block)
+        border = self._border()
         self.linear_backend = instance
         self.linear_analysis = (
             analysis
             if analysis is not None
-            else LinearPlan(topology=topology, layout=self.layout, precision=self.precision)
+            else LinearPlan(
+                topology=topology, layout=self.layout, precision=self.precision, border=border
+            )
         )
         self.reverse_linear_analysis = (
             self.linear_analysis
             if self.reverse_precision is None
-            else LinearPlan(topology=topology, layout=self.layout, precision=self.reverse_precision)
+            else LinearPlan(
+                topology=topology,
+                layout=self.layout,
+                precision=self.reverse_precision,
+                border=border,
+            )
         )
+
+    def _border(self) -> int:
+        """The number of bordered-global unknowns at the end of the factored system.
+
+        The globals are the problem's trailing ``"global"`` partition; on the
+        reduced route only the algebraic ones are unknowns of the system, and
+        they come last among the algebraic indices. The linear route factors
+        the system's leading block and eliminates them last (see
+        [LinearPlan][diff_soup.nonlinear._kkt.LinearPlan]), as the corrector
+        eliminates them from its state block. ``0`` without globals, or when
+        they would leave no leading block.
+        """
+        partitions = getattr(self.structure, "partitions", None) or ()
+        spans = [(int(lo), int(hi)) for name, lo, hi in partitions if name == "global"]
+        if len(spans) != 1 or spans[0][1] != self.n:
+            return 0
+        lo = spans[0][0]
+        if self.route == "joint":
+            border, size = self.n - lo, self.n
+        else:
+            a_idx = np.asarray(self.a_idx, dtype=np.int64)
+            border, size = int(np.count_nonzero(a_idx >= lo)), self.n_a
+            if border and not bool(np.all(a_idx[size - border :] >= lo)):
+                return 0
+        return border if 0 < border < size else 0
 
 
 def build_consistent_init_plan(

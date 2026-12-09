@@ -395,17 +395,30 @@ def refuse_unprojected_start(problem: Any, skip: bool, refused: str) -> None:
 def sensitivity_analyses(engine: Any, problem: Any, backend: Any, layout: Any) -> tuple[Any, Any]:
     """The forward and reverse analyses of the accepted root's sensitivity solves.
 
-    The per-step root derivative factors the full-system matrix at the accepted
-    root exactly, the tangent solve the matrix and a reverse sweep its transpose,
-    each under the precision policy of its direction, through the engine's own
-    backend; a dense-mode plan hands them the full dense pattern. The symbolic
-    analysis is problem-static.
+    The per-step root derivative solves with the full-system matrix at the
+    accepted root exactly, the tangent solve the matrix and a reverse sweep its
+    transpose, each under the precision policy of its direction, through the
+    engine's own backend; a dense-mode plan hands them the full dense pattern.
+    A sparse problem with bordered globals (``n_lam`` trailing unknowns)
+    declares them as the plan's border: the backend factors the state block,
+    as the corrector does, and the globals are eliminated last by their Schur
+    complement, so a closing row with a zero diagonal never meets a factor
+    that cannot pivot. The symbolic analysis is problem-static.
     """
     topology = problem.full_topology
+    border = int(getattr(problem, "n_lam", 0) or 0)
     if topology is None:
         topology = SparseTopology.full(int(problem.n))
+        border = 0
     forward, reverse = (
-        analyze_sensitivity(backend, topology, layout=layout, precision=engine.precision, mode=mode)
+        analyze_sensitivity(
+            backend,
+            topology,
+            layout=layout,
+            precision=engine.precision,
+            mode=mode,
+            border=border,
+        )
         for mode in ("forward", "reverse")
     )
     return forward, reverse

@@ -97,6 +97,7 @@ def analyze_sensitivity(
     layout: Any,
     precision: Any,
     mode: str,
+    border: int = 0,
 ) -> Any:
     """The analysis plan of an accepted-root sensitivity system, with its complete policy.
 
@@ -113,6 +114,9 @@ def analyze_sensitivity(
         layout: The problem's [Layout][diff_soup.Layout].
         precision: The engine's [Precision][diff_soup._precision.Precision].
         mode: ``"forward"`` or ``"reverse"``, the derivative direction.
+        border: The number of bordered-global rows and columns at the end of
+            ``topology``, which the solves eliminate last (see
+            [LinearPlan][diff_soup.nonlinear._kkt.LinearPlan]).
 
     Returns:
         The plan.
@@ -124,6 +128,7 @@ def analyze_sensitivity(
         layout=layout,
         options=tuple(sorted((linear_analyze_options(selected) or {}).items())),
         precision=selected,
+        border=int(border),
     )
 
 
