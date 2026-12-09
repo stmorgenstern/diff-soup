@@ -87,6 +87,7 @@ from jaxtyping import PyTree
 from numpy.typing import DTypeLike
 
 from diff_soup._schedule import ScheduleArrays, SegmentEnds, solve_schedule
+from diff_soup._schedule.solve import _PAUSE_EVERY
 from diff_soup.optimization.inference.engine._reads import on_reads, state_reads
 from diff_soup.optimization.inference.engine._status import LaneStatus, lane_status
 from diff_soup.timestepping.vsvo.solution import Solution
@@ -150,6 +151,9 @@ class LaneProgram:
         initial: ``initial(theta, y0)``, the starting state of every lane
             computed from its parameters and its given ``y0``, for lanes of a
             ``ComputedInitialState``; ``None`` starts each lane from ``y0``.
+        pause_every: The ``pause_every`` of a scheduled lane's
+            ``solve_schedule``. ``batched_kernel`` sets it per call: 100 for a
+            call of more than one lane, ``None`` (no pause) for a call of one.
     """
 
     problem: Any
@@ -164,6 +168,7 @@ class LaneProgram:
     links: tuple = ()
     link_coordinates: int = 0
     initial: Optional[Callable] = None
+    pause_every: Optional[int] = None
 
 
 class StreamInputs(eqx.Module):
@@ -581,6 +586,7 @@ def _solve_lane(program: LaneProgram, point: Array, lane: LaneInputs) -> tuple:
             adjoint=getattr(program.solver, "adjoint", None),
             dt0=lane.dt0,
             entries=entries,
+            pause_every=program.pause_every,
         )
         ends = _segment_ends(segments, lane.t0)
     states = solution.ys
@@ -856,14 +862,25 @@ def batched_kernel(program: LaneProgram, mode: str) -> Callable[[Array, LaneInpu
     Returns:
         ``kernel(points, lanes)``: ``points`` holds one narrow point per lane,
         ``lanes`` one [LaneInputs][diff_soup.optimization.inference.engine._kernel.LaneInputs]
-        whose leaves lead with the lane axis. The result leads with the lane
-        axis too. The ``frozen`` kernel is ``kernel(points, lanes, jacobians)``,
+        whose leaves lead with the lane axis. A scheduled lane pauses its
+        segments every 100 attempts in a call of more than one lane (on a
+        mesh, on each device), and not at all in a call of one. The result
+        leads with the lane axis too. The ``frozen`` kernel is ``kernel(points, lanes, jacobians)``,
         one Jacobian per lane. The program is compiled once per batch width.
     """
     if mode not in _LANE_FUNCTIONS:
         raise ValueError(f"a lane kernel runs in one of the modes {MODES}; got {mode!r}.")
     function = _LANE_FUNCTIONS[mode]
-    return jax.jit(jax.vmap(lambda point, lane, *kept: function(program, point, lane, *kept)))
+
+    def call(points: Array, lanes: LaneInputs, *kept: Array) -> LaneResult:
+        # A scheduled lane pauses its segments only beside other lanes (``solve_schedule``).
+        width = int(jnp.shape(points)[0])
+        paused = dataclasses.replace(program, pause_every=_PAUSE_EVERY if width > 1 else None)
+        return jax.vmap(lambda point, lane, *kept: function(paused, point, lane, *kept))(
+            points, lanes, *kept
+        )
+
+    return jax.jit(call)
 
 
 __all__ = [

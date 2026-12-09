@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Performance
+
+- Under `vmap`, the records of a scheduled study now go through their segments each at its own pace: `ds.solve_schedule(pause_every=n)` pauses a segment's solve every `n` attempts and resumes it, so a record goes on to its next segment when its own segment ends instead of waiting for the others. The lowered study passes `pause_every=100` when it solves several records together, and none for a record alone, which gains nothing from pausing. `solve_schedule` does not pause by default. Thirteen records on a workstation GPU: 342.7 s to 244.9 s.
+
 ## 1.2.0 (2026-11-11)
 
 Sparsity read from the equations, compiled constrained optimization in `ds.optimization`, and control problems in `ds.optimization.control`, with complex linear solves on every exact backend, a public schedule solve, and fixes to JIDA and consistent initialization.

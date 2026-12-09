@@ -533,6 +533,7 @@ def test_schedules_in_one_vmap_go_through_their_segments_each_at_its_own_pace():
     lanes = (long.padded(4), ds.schedule_arrays(short, modes))
 
     def solve(schedule):
+        # The pause the batched study passes for a call of more than one lane.
         return ds.solve_schedule(
             problem,
             ds.JIDA(linear="dense", **_FINE),
@@ -541,6 +542,7 @@ def test_schedules_in_one_vmap_go_through_their_segments_each_at_its_own_pace():
             t0=0.0,
             t_end=8.0,
             times=jnp.linspace(1.0, 8.0, 8),
+            pause_every=100,
         )[0]
 
     batched = jax.jit(jax.vmap(solve))
@@ -685,6 +687,35 @@ def test_forward_mode_through_a_schedule_paused_inside_its_segments_is_the_unpau
     both = jax.vmap(lambda rate, schedule: slopes(rate, schedule, pause_every=7))(rates, stacked)
     for lane, own in enumerate(alone):
         assert_same(jax.tree_util.tree_map(lambda leaf: leaf[lane], both), own)
+
+
+def test_a_lone_scheduled_solve_compiles_the_program_that_does_not_pause():
+    """``solve_schedule`` pauses only when asked: its default program is the unpaused one."""
+    problem = operational_cell().build()
+    holds = ds.schedule_arrays(
+        ds.Schedule([ds.Segment(current=c, duration=0.5) for c in (0.5, 1.5, -0.5)]),
+        problem.operational_modes(),
+    )
+    y0 = jnp.concatenate([jnp.full((4,), 2.0), jnp.zeros((1,))])
+
+    def text(**pause):
+        def solve(schedule):
+            return ds.solve_schedule(
+                problem,
+                ds.JIDA(linear="dense", **_FINE),
+                schedule,
+                y0,
+                t0=0.0,
+                t_end=1.5,
+                times=jnp.asarray([0.5, 1.0, 1.5]),
+                **pause,
+            )[0].ys
+
+        return jax.jit(solve).lower(holds).as_text()
+
+    lone = text()
+    assert lone == text(pause_every=None)
+    assert lone != text(pause_every=100)
 
 
 def _van_der_pol():

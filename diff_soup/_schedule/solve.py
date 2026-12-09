@@ -211,7 +211,9 @@ def _merge(merged: Any, part: Any, take: Any, count: int) -> Any:
 _DEFAULT_MAX_STEPS = 10_000
 
 #: The attempts after which a segment's solve pauses, so that the lanes of a
-#: batch go through their segments each on its own (``solve_schedule``).
+#: batch go through their segments each on its own: the ``pause_every`` the
+#: batched study passes for a call of more than one lane. A lone solve gains
+#: nothing from pausing, so ``solve_schedule`` does not pause by default.
 _PAUSE_EVERY = 100
 
 
@@ -270,7 +272,7 @@ def solve_schedule(
     dt0: Any = None,
     max_steps: Optional[int] = None,
     entries: Optional[tuple] = None,
-    pause_every: Optional[int] = _PAUSE_EVERY,
+    pause_every: Optional[int] = None,
 ) -> tuple[Solution, SegmentEnds]:
     """Solve the segments of a schedule one after another and merge their samples.
 
@@ -319,15 +321,16 @@ def solve_schedule(
 
     With more than one segment the program holds one solve whatever the
     capacity. A segment that does not run still executes a short solve whose
-    outputs are discarded and whose work is not counted. In the forward-only
-    step loop (no reverse adjoint) a segment's solve pauses every
-    ``pause_every`` attempts and resumes where it stopped, inside a
+    outputs are discarded and whose work is not counted. With ``pause_every``
+    given, in the forward-only step loop (no reverse adjoint) a segment's solve
+    pauses every ``pause_every`` attempts and resumes where it stopped, inside a
     ``jax.lax.while_loop`` over the pieces: under ``jax.vmap`` each lane goes on
     to its next segment when its own segment ends, instead of waiting for every
     lane to end that segment, and a lane waits at most ``pause_every``
     attempts. A paused solve resumes its whole step loop, so the attempts are
     those of the solve that does not pause. Otherwise, and with
-    ``pause_every=None``, the segments run inside ``jax.lax.scan``. Inside the scan the solve cannot see a differentiation applied
+    ``pause_every=None`` (the default, for a solve alone), the segments run
+    inside ``jax.lax.scan``. Inside the scan the solve cannot see a differentiation applied
     around it: reverse mode then differentiates through JAX's transposition of
     the forward rule. Every number may be traced; the function is valid under
     ``jax.jit``, ``jax.vmap``, ``jax.jacfwd``, and ``jax.grad`` with a reverse
@@ -377,8 +380,10 @@ def solve_schedule(
             ``SaveAt(entries=...)``; the merged ``ys`` then has one column per
             entry. ``None`` stores them all.
         pause_every: The attempts after which a segment's solve pauses and
-            resumes, in the forward-only step loop; ``None`` solves each
-            segment in one piece.
+            resumes, in the forward-only step loop; ``None`` (the default)
+            solves each segment in one piece. Pausing pays only under
+            ``jax.vmap``: the batched study passes 100 for a call of more than
+            one lane.
 
     Returns:
         ``(solution, ends)``: the merged ``Solution`` and the
