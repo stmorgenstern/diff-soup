@@ -1,6 +1,7 @@
 """Implicit layer: root derivatives by the implicit-function rule (the exact sensitivity matrix
 at the converged root, never the Newton iterations), consistent initialization and projection
-derivatives, and the content-keyed, bounded solver-view cache."""
+derivatives, the content-keyed, bounded solver-view cache, and forward slopes that reuse each
+step's corrector factor."""
 
 from __future__ import annotations
 
@@ -9,6 +10,7 @@ import dataclasses
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 
 import diff_soup as ds
 from diff_soup.problem.implicit import (
@@ -17,7 +19,8 @@ from diff_soup.problem.implicit import (
     implicit_step_root,
     solver_view,
 )
-from tests.support.problems import DecayODE
+from tests.support.problems import DecayODE, SparseChainDAE, endpoint
+from tests.support.programs import equations
 
 _OK, _T, _CJ = jnp.asarray(True), jnp.asarray(0.4), jnp.asarray(2.5)
 _Q, _GUESS = jnp.asarray([0.1, -0.2]), jnp.zeros(2)
@@ -385,3 +388,73 @@ def test_the_solver_view_cache_is_keyed_on_content_and_bounded():
     again = solver_view(problems[0])
     assert (rebuilt, changed, again is first, again == first) == (True, False, False, True)
     assert solver_view(problems[-1]) is views[-1]
+
+
+# measured 1.6e-8 unrefined and 3.6e-16 after one refinement, relative to the exact slopes'
+# largest entry, workstation 2026-12-09,
+# pytest tests/contracts/test_implicit_layer.py::test_forward_slopes_that_reuse_the_step_factor_refine_to_the_exact_ones
+_UNREFINED, _REFINED = 1e-7, 1e-14
+#: Solver settings (requested tolerances, not asserted bounds).
+_CHAIN_SOLVER = ds.JIDA.flash(linear="dense", **{"rtol": 1e-6, "atol": 1e-8})
+
+
+def _chain_end(refinement, adjoint=None):
+    """The end state of the sparse chain DAE (a bordered global) under the flash JIDA profile,
+    which refreshes its matrix at every Newton iteration, as a function of the decay rate."""
+    case = SparseChainDAE(precision=ds.Precision(forward_sensitivity_refinement=refinement))
+    kwargs = {"t1": 0.5, "consistent_ic": True} | ({} if adjoint is None else {"adjoint": adjoint})
+    return lambda rate: endpoint(case.problem, _CHAIN_SOLVER, rate, case.initial_state(), **kwargs)
+
+
+def test_forward_slopes_that_reuse_the_step_factor_refine_to_the_exact_ones():
+    """Forward slopes solved with each step's corrector factor instead of a factor at the root
+    are close to the exact slopes unrefined, and equal them to rounding after one refinement."""
+    exact, unrefined, refined = (
+        jax.jit(jax.jacfwd(_chain_end(n)))(jnp.asarray(0.4)) for n in (None, 0, 1)
+    )
+    scale = jnp.max(jnp.abs(exact))
+    assert jnp.max(jnp.abs(unrefined - exact)) <= _UNREFINED * scale
+    assert jnp.max(jnp.abs(refined - exact)) <= _REFINED * scale
+
+
+def _root_solves(end):
+    """Whether each root-shaped solve of ``end``'s forward slopes factors in its solve and in its
+    transposed solve (solves without a factored transposed solve are left out)."""
+
+    def factors(program):
+        return any(eqn.primitive.name == "phased_factor" for eqn in equations(program))
+
+    program = jax.make_jaxpr(jax.jacfwd(end))(jnp.asarray(0.4))
+    pairs = [
+        (factors(eqn.params["jaxprs"].solve), factors(eqn.params["jaxprs"].transpose_solve))
+        for eqn in equations(program)
+        if eqn.primitive.name == "custom_linear_solve"
+        and eqn.params["jaxprs"].transpose_solve is not None
+    ]
+    return [pair for pair in pairs if pair[1]]
+
+
+def test_forward_slopes_that_reuse_the_step_factor_factor_nothing_at_the_root():
+    """With a refinement count the step root's tangent solve factors nothing, while its
+    transposed solve and the consistent start's solve keep their factorizations."""
+    assert _root_solves(_chain_end(None)) == [(True, True), (True, True)]
+    assert _root_solves(_chain_end(0)) == [(True, True), (False, True)]
+
+
+def test_a_gradient_is_unchanged_by_the_forward_refinement_choice():
+    """A reverse-mode gradient factors the transposed matrix at every root whatever the forward
+    refinement choice, and gives the same bits with it as without it."""
+    adjoint = ds.CheckpointAdjoint(checkpoints=8)
+    exact, reused = (
+        jax.jit(jax.grad(lambda rate, end=_chain_end(n, adjoint): jnp.sum(end(rate) ** 2)))(
+            jnp.asarray(0.4)
+        )
+        for n in (None, 0)
+    )
+    assert exact == reused
+
+
+def test_a_negative_refinement_count_is_refused():
+    """``forward_sensitivity_refinement`` is ``None`` or a nonnegative count."""
+    with pytest.raises(ds.ConfigurationError, match="forward_sensitivity_refinement"):
+        ds.Precision(forward_sensitivity_refinement=-1)

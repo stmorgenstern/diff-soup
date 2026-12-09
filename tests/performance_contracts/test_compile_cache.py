@@ -1,7 +1,8 @@
 """Compile cache: value changes never retrace, the program is flat in the mesh, inexact-solve
 arguments leave an exact solve's program unchanged, batched solves keep their corrector
 branches, a checkpoint stores the iteration matrix once, a reverse sweep assembles a root's
-matrix inside the solve that factors it, an undifferentiated checkpoint solve keeps its
+matrix inside the solve that factors it, a batch of lanes evaluates the state Jacobian per lane
+as often as one lane alone, an undifferentiated checkpoint solve keeps its
 compiled temporaries at their measured size, saved output holds a bounded number of copies
 of the trajectory, a schedule solve given new durations and targets traces once, and a control
 problem or a receding horizon of one configuration compiles once."""
@@ -259,6 +260,50 @@ def test_a_reverse_sweep_assembles_each_root_matrix_inside_its_transposed_solve(
     ]
     assert solves
     assert all(map(_factored_inside, solves))
+
+
+def _counted_decay(counts):
+    """``y' = -k y`` on two rows as an implicit residual whose ``F_y`` callback records one
+    entry in ``counts`` for each lane that evaluates it and uses the result."""
+    diagonal = SparseTopology(rows=np.arange(2), cols=np.arange(2), n_dofs=2)
+
+    def tally(_):
+        counts.append(1)
+        return np.zeros((), np.float64)
+
+    def dy_values(t, y, ydot, theta, control):
+        shape = jax.ShapeDtypeStruct((), y.dtype)
+        return theta + jax.pure_callback(tally, shape, y[0], vmap_method="sequential")
+
+    return ds.ImplicitProblem(
+        residual=lambda t, y, ydot, theta, control: ydot + theta * y,
+        structure=ds.DAEStructure(differential_vars=np.ones((2,), dtype=bool)),
+        linearization=ds.ResidualLinearization(
+            sparsity=ds.ResidualSparsity(dy=diagonal, dydot=diagonal), dy_values=dy_values
+        ),
+    )
+
+
+def test_a_batch_of_lanes_evaluates_the_state_jacobian_as_often_as_its_lanes_alone():
+    """Forward slopes of a JIDA solve evaluate the state Jacobian as often per lane in a batch
+    of two identical lanes as in one lane alone: the root's derivative rule evaluates the
+    partials it offers at the root only when some lane can consume them."""
+    counts = []
+    problem = _counted_decay(counts)
+    solver = ds.JIDA.stock(linear="dense", **{"rtol": 1e-6, "atol": 1e-8})
+
+    def slopes(rate):
+        def end(th):
+            saveat = ds.SaveAt(t1=True)
+            return ds.pdesolve(problem, solver, (0.0, 0.5), jnp.ones(2), theta=th, saveat=saveat)
+
+        return jax.jacfwd(lambda th: end(th).ys[-1])(rate)
+
+    jax.block_until_ready(jax.jit(slopes)(jnp.asarray(0.4)))
+    alone = len(counts)
+    counts.clear()
+    jax.block_until_ready(jax.jit(jax.vmap(slopes))(jnp.asarray([0.4, 0.4])))
+    assert len(counts) == 2 * alone
 
 
 # measured 780,232 bytes of compiled temporaries, identical over three compiles (argument 2,531

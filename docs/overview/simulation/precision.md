@@ -225,3 +225,10 @@ order](sensitivities.md#second-order)).
   unchanged ([sensitivities and autodiff](sensitivities.md)).
   `Precision.fp64()` and `Precision.fp32()` leave the reverse fields
   unset.
+- `forward_sensitivity_refinement=n` makes `JIDA`'s forward
+  sensitivities skip the factorization at each step's root. They are
+  solved with the matrix the step's corrector already factored, then
+  refined `n` times against the root's matrix (`n = 0` does not even
+  assemble it). The forward derivative is then close to the exact one
+  but not equal to it. `None`, the default, factors the exact matrix,
+  and the reverse sweep always does.

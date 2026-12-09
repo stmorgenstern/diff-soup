@@ -47,6 +47,7 @@ no longer converges within the backend's ``lagged_max_iter`` iterations.
 from __future__ import annotations
 
 import functools
+from typing import Any
 
 import equinox as eqx
 import jax
@@ -91,12 +92,18 @@ class IterationMatrixCertificate(eqx.Module):
         cj: The leading coefficient the values were composed with.
         at_root: Whether the values were evaluated at this accepted root.
         exact: Static declaration that the values are exact, not approximate.
+        step_factor: The step's corrector matrix with a ``solve`` method (a
+            [StepFactor][diff_soup.timestepping.vsvo.common.linear_ops.StepFactor]),
+            offered to the forward sensitivity solve when its plan asks to
+            reuse it (``step_refinement``), else ``None``. It is approximate
+            and never attested.
     """
 
     values: jax.Array
     cj: jax.Array
     at_root: jax.Array
     exact: bool = eqx.field(static=True, default=True)
+    step_factor: Any = None
 
 
 def iteration_matrix_offering(plan, fy_values, fydot_values, cj, at_root):
@@ -299,11 +306,19 @@ def _sensitivity_solve(
 
     An offered ``certificate`` supplies the matrix values when its
     attestations hold; without one (the default) the matrix is rebuilt from
-    the plan.
+    the plan. When the forward plan sets ``step_refinement`` and the
+    certificate offers a ``step_factor``, the forward solve factors nothing:
+    it solves with the step's corrector matrix and refines that many times
+    against ``A_*`` (see
+    [transposable_solve][diff_soup.nonlinear._kkt.transposable_solve]); the
+    transposed solve stays exact.
     """
     adjoint_dtype = getattr(
         getattr(reverse_analysis, "precision", None), "adjoint_compute_dtype", None
     )
+    step_factor = None if certificate is None else certificate.step_factor
+    refinement = getattr(analysis, "step_refinement", None)
+    forward_inverse = None if step_factor is None or refinement is None else step_factor.solve
     topology = None
     dense = backend is None or analysis is None or plan.mode != "sparse"
     if backend is None or analysis is None:
@@ -345,6 +360,8 @@ def _sensitivity_solve(
         reverse_route=reverse,
         adjoint_dtype=adjoint_dtype,
         transpose_solve=transpose_solve,
+        forward_inverse=forward_inverse,
+        refinement=0 if refinement is None else int(refinement),
     )
 
 

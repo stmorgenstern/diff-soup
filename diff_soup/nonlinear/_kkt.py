@@ -138,6 +138,12 @@ class LinearPlan:
             block and eliminates the border last, by its dense Schur
             complement (see [RouteFactor][diff_soup.nonlinear._kkt.RouteFactor]).
             ``0`` (the default) factors the whole matrix.
+        step_refinement: ``None`` (the default) for a plan whose matrix is
+            factored. A count ``n`` asks a consumer that holds the
+            factorization of a nearby matrix to solve with it instead, then
+            refine ``n`` times against this matrix (see
+            [transposable_solve][diff_soup.nonlinear._kkt.transposable_solve]);
+            a consumer that holds none factors as before.
     """
 
     topology: SparseTopology
@@ -145,6 +151,7 @@ class LinearPlan:
     options: tuple = ()
     precision: Any = None
     border: int = 0
+    step_refinement: Optional[int] = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -862,6 +869,31 @@ class _WholePattern:
     backend: Any = None
 
 
+def refined_solve(inverse: Any, matvec: Any, b: Any, steps: int) -> jax.Array:
+    """``inverse(b)`` refined ``steps`` times against ``matvec``, linear in ``b``.
+
+    ``inverse`` applies an approximation of ``A^-1`` (a factorization of a
+    nearby matrix, say) and ``matvec`` applies ``A``. Each correction adds
+    ``inverse(b - A x)`` to the solution ``x``, so the error contracts by the
+    distance of ``inverse`` from ``A^-1`` at each step. With no corrections
+    ``matvec`` is never called.
+
+    Args:
+        inverse: The approximate inverse, linear in its argument.
+        matvec: The product with ``A``.
+        b: The right-hand side.
+        steps: The number of corrections, a nonnegative Python int.
+
+    Returns:
+        The solution, with the shape and dtype of ``b``.
+    """
+    b = jnp.asarray(b)
+    x = jnp.asarray(inverse(b)).astype(b.dtype)
+    for _ in range(int(steps)):
+        x = x + jnp.asarray(inverse(b - matvec(x))).astype(b.dtype)
+    return x
+
+
 def transposable_solve(
     route: LinearRoute,
     values: Any,
@@ -870,6 +902,8 @@ def transposable_solve(
     reverse_route: Optional[LinearRoute] = None,
     adjoint_dtype: Any = None,
     transpose_solve: Any = None,
+    forward_inverse: Any = None,
+    refinement: int = 0,
 ) -> jax.Array:
     """``x = A^-1 rhs``, linear in ``rhs``, whose transpose factors ``A^T`` directly.
 
@@ -886,6 +920,13 @@ def transposable_solve(
     asks a backend for the transposed solve of one. ``transpose_solve``, a
     function of the cotangent, replaces that transposed solve entirely (an
     iterative backend's preconditioned transposed solve, say).
+    ``forward_inverse``, a function linear in its argument that applies an
+    approximation of ``A^-1`` (the factorization of a nearby matrix that the
+    caller already holds), replaces the forward factorization: the forward
+    solve applies it and ``refinement`` corrections against ``A``
+    ([refined_solve][diff_soup.nonlinear._kkt.refined_solve]) and factors
+    nothing, and with no corrections the values of ``A`` are never computed.
+    The transposed solve is unaffected.
 
     Differentiated again, in either mode, the derivative of the solution
     along a tangent ``dA`` of the values is ``A^-1 (drhs - dA x)`` (or its
@@ -914,6 +955,10 @@ def transposable_solve(
             at, or ``None`` for the values' own.
         transpose_solve: ``cotangent -> solution`` replacing the transposed
             factor's solve, or ``None``.
+        forward_inverse: ``rhs -> approximate solution`` replacing the
+            forward factorization, or ``None``.
+        refinement: The corrections against ``A`` that follow
+            ``forward_inverse``, a nonnegative Python int.
 
     Returns:
         The solution, with the shape and dtype of ``rhs``.
@@ -937,7 +982,16 @@ def transposable_solve(
         return pattern_matvec(analysis, values_of(), x, transpose=False).astype(rhs.dtype)
 
     def solve(_, b):
-        """The forward solve: a factor of ``A`` on ``route``."""
+        """The forward solve: a factor of ``A`` on ``route``, or the caller's inverse refined."""
+        if forward_inverse is not None:
+            if not refinement:
+                return refined_solve(forward_inverse, None, b, 0)
+            values = values_of()
+
+            def product(x):
+                return pattern_matvec(analysis, values, x, transpose=False).astype(b.dtype)
+
+            return refined_solve(forward_inverse, product, b, refinement)
         held = RouteFactor(route, jnp.asarray(values_of()), orientation="A")
         return held.linear_solve(b).astype(b.dtype)
 

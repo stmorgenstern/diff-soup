@@ -20,6 +20,9 @@ attempts and builds the solve callables of one attempt:
   builds the ``solve`` and ``solve_many`` callables against it, and
   [linearize][diff_soup.timestepping.vsvo.common.linear_ops.linearize] does
   both.
+* [StepFactor][diff_soup.timestepping.vsvo.common.linear_ops.StepFactor] offers
+  an accepted step's held matrix to the solves of the step's forward
+  derivative, when the precision policy asks for them to reuse it.
 
 A backend that keeps its factors in native or host storage factors in the
 process-wide default solve context: the engine's carry starts from
@@ -74,7 +77,7 @@ from diff_soup.linear import (
 )
 from diff_soup.linear._context import DEFAULT_CONTEXT
 from diff_soup.linear._refine import refine, refine_fixed
-from diff_soup.nonlinear._kkt import LinearPlan, LinearRoute, linear_route
+from diff_soup.nonlinear._kkt import LinearPlan, LinearRoute, _stable_small_solve, linear_route
 from diff_soup.timestepping.vsvo.common.backends import (
     adaptive_rung_precisions,
     linear_analyze_options,
@@ -519,10 +522,68 @@ def linearize(
     return (held, *solves)
 
 
+class StepFactor(eqx.Module):
+    """A step's corrector matrix, offered to the solves of the step's forward derivative.
+
+    The corrector of an accepted step solves its Newton systems with the
+    bordered matrix ``M = [[A, B], [C, D]]`` it holds: the held factor of the
+    state block ``A`` and the coupling blocks ``B``, ``C`` and ``D`` of the
+    bordered globals. [solve][diff_soup.timestepping.vsvo.common.linear_ops.StepFactor.solve]
+    applies ``scale * M^-1`` the way the corrector does: one solve with the
+    held factor, and the globals eliminated by their Schur complement. It
+    factors nothing; the solves read the held factor while it still holds the
+    step's factorization, so it serves only the forward derivative of the
+    step that made it.
+
+    ``M`` is the iteration matrix at the step's predictor, or at an earlier
+    step's where the setup gate kept an older matrix, and ``scale`` is the
+    rescale the corrector applies to the latter, ``2 / (1 + cj / cj_M)``
+    (``1`` for a matrix assembled at the step's own leading coefficient).
+
+    Attributes:
+        held: The [HeldMatrix][diff_soup.timestepping.vsvo.common.linear_ops.HeldMatrix]
+            of the state block.
+        b: The coupling block ``(n_u, n_lam)``.
+        c: The coupling block ``(n_lam, n_u)``.
+        d: The globals' block ``(n_lam, n_lam)``.
+        scale: The corrector's rescale of a solution with ``M``.
+        rung: The active precision rung (``int32``) under the adaptive
+            ladder, else ``None``.
+        linear: The corrector's linear configuration.
+        regularization: The relative Tikhonov term of the Schur solve.
+    """
+
+    held: HeldMatrix
+    b: jax.Array
+    c: jax.Array
+    d: jax.Array
+    scale: jax.Array
+    rung: Any
+    linear: CorrectorLinear = eqx.field(static=True)
+    regularization: float = eqx.field(static=True)
+
+    def solve(self, rhs: jax.Array) -> jax.Array:
+        """``scale * M^-1 rhs`` for a right-hand side ``(n,)`` or a block ``(nrhs, n)``."""
+        rhs = jnp.asarray(rhs)
+        if rhs.ndim == 2:
+            return jax.vmap(self.solve)(rhs)
+        solve_one, solve_many = held_solves(self.held, linear=self.linear, rung=self.rung)
+        n_u = self.b.shape[0]
+        du = jnp.asarray(solve_one(rhs[:n_u])).astype(rhs.dtype)
+        if self.b.shape[1] == 0:
+            return du * self.scale.astype(rhs.dtype)
+        du_b = jnp.asarray(solve_many(self.b.T)).T.astype(rhs.dtype)
+        schur = self.d - self.c @ du_b
+        dlam = _stable_small_solve(schur, rhs[n_u:] - self.c @ du, self.regularization)
+        x = jnp.concatenate([du - du_b @ dlam, dlam])
+        return x * self.scale.astype(rhs.dtype)
+
+
 __all__ = [
     "CorrectorLinear",
     "HeldMatrix",
     "SolveFn",
+    "StepFactor",
     "corrector_linear",
     "empty_held",
     "held_solves",
