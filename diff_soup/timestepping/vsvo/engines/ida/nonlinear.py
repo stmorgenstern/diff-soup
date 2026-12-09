@@ -663,7 +663,10 @@ def ida_corrector(
 
             def _setup_held(_operand):
                 (a_new, *rest), fydot_new, njac_new = _primary_pack(None)
-                refreshed = refactor_held(held_frozen, a_new, call_lsetup, linear=linear)
+                # A lane the loop does not keep may hold any values here (zeros where the
+                # conditionals skipped its branch): it never asks, so no backend factors them.
+                asks = call_lsetup if live is None else call_lsetup & jnp.asarray(live, jnp.bool_)
+                refreshed = refactor_held(held_frozen, a_new, asks, linear=linear)
                 return refreshed, tuple(rest), fydot_new, njac_new
 
             call_native = call_lsetup | jnp.logical_not(jnp.asarray(held_current, jnp.bool_))
