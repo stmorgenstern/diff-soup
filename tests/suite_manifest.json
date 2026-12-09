@@ -1,9 +1,9 @@
 {
   "budgets": {
-    "test_files": 56,
-    "test_functions": 582,
-    "collected_tests": 1001,
-    "source_lines": 21420
+    "test_files": 57,
+    "test_functions": 586,
+    "collected_tests": 1005,
+    "source_lines": 21653
   },
   "tier_budgets": {
     "public_api": {
@@ -13,10 +13,10 @@
       "lines": 7774
     },
     "contracts": {
-      "files": 23,
-      "functions": 265,
-      "collected": 505,
-      "lines": 8829
+      "files": 24,
+      "functions": 269,
+      "collected": 509,
+      "lines": 9062
     },
     "performance_contracts": {
       "files": 3,
@@ -146,7 +146,8 @@
     "tests/contracts/test_study_reads.py",
     "tests/multi_device/test_study_reads_world.py",
     "tests/support/study_reads_world.py",
-    "tests/support/counts.py"
+    "tests/support/counts.py",
+    "tests/contracts/test_side_by_side_batches.py"
   ],
   "test_files": [
     "tests/public_api/test_recipe_build.py",
@@ -204,7 +205,8 @@
     "tests/public_api/test_links.py",
     "tests/multi_device/test_linked_world.py",
     "tests/contracts/test_study_reads.py",
-    "tests/multi_device/test_study_reads_world.py"
+    "tests/multi_device/test_study_reads_world.py",
+    "tests/contracts/test_side_by_side_batches.py"
   ],
   "feature_contracts": [
     {
@@ -430,6 +432,10 @@
     {
       "file": "tests/contracts/test_implicit_layer.py",
       "feature": "Implicit layer: root derivative exactness and policy invariance, consistent initialization and projection derivatives, the solver view cache, forward slopes that reuse the step's corrector factor"
+    },
+    {
+      "file": "tests/contracts/test_side_by_side_batches.py",
+      "feature": "Side-by-side batches: records whose pieces differ in kind and number share one bucket and one compiled program and give in it what they give alone; a failed record is solved again from smaller first steps without its batch; a paused solve reports the counts of the solve that does not pause; a solver's solve is entered once per part of a paused piece"
     }
   ]
 }
