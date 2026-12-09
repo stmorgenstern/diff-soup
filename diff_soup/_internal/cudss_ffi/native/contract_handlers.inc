@@ -215,20 +215,24 @@
 // failure is an error of the call, never a status.
 //
 // Batch sides: a batch side runs with matching off (CUDSS_MATCHING_ALG_NONE), so it factors every
-// lane by LU (whatever the declaration) with pivot perturbation off and without matching. A stacked
-// tile is one cuDSS system, whose factor diagonal (CUDSS_DATA_DIAG) holds every lane's pivots in
-// the rows' original order, so one device pass over the values and diagonals of the lanes a numeric
-// phase factored, read back once, gives each lane's status: a lane with non-finite values is
-// NONFINITE; a lane whose diagonal holds a non-finite or a zero entry, or whose smallest pivot
-// magnitude is at most the square root of the unit roundoff times its largest, is suspect. cuDSS
-// reports neither CUDSS_DATA_INFO nor a diagonal per lane on a uniform batch (CUDSS_DATA_DIAG gives
-// the first lane's only, measured with cuDSS 1.0.0.35), so a uniform batch settles the statuses of
-// the lanes a numeric phase factored with a status solve instead: every such lane solves A_l x =
-// A_l x* for a known x* (status_kernels.h), and one device pass over those lanes' values and errors
-// x - x*, read back once, gives each lane's status. A lane with non-finite values is NONFINITE; a
-// lane whose error is non-finite (a zero pivot) or larger than the square root of the unit roundoff
-// times the largest entry of x* (an unstable or ill-conditioned factor without matching) is
-// suspect. In either layout a suspect lane is factored again alone on a single side of the slot,
+// lane by LU (whatever the declaration) with pivot perturbation off and without matching. Such a
+// factor may be unstable where a matched one is not, so in both layouts every numeric phase is
+// followed by a status solve of the lanes it factored: every such lane solves A_l x = A_l x* for a
+// known x* (status_kernels.h), with the refinement its own solves take, and one device pass over
+// those lanes' values and the backward errors ||A_l x* - A_l x||_2 / sqrt(|| |A_l| |x| ||_2^2 +
+// ||A_l x*||_2^2) of their solutions, read back once, gives each lane's status. A lane with
+// non-finite values is NONFINITE; a lane whose backward error is non-finite (a zero pivot) or
+// above BatchBackwardErrorBound (eps^(3/4), the test diff-soup's joint solve puts to its own
+// direct solves) is suspect. The error is the residual against the sizes of the terms that make
+// it, so a lane whose pivots span many decades because its unknowns or equations differ in scale
+// is served by the batch factor as long as that factor solves it to a few roundoffs of its
+// terms; a lane whose factor grows (no matching, an ill-placed small pivot) is not. A stacked
+// tile is one cuDSS system whose lanes are its diagonal blocks; its status solve runs on all its
+// lanes at once (a stacked tile has no mask). cuDSS reports no CUDSS_DATA_INFO per lane on a
+// uniform batch, and the factor diagonal of neither layout says whether a lane's solve is
+// accurate.
+//
+// In either layout a suspect lane is factored again alone on a single side of the slot,
 // configured and checked as the side of a single slot is (matching, the status rules above,
 // re-analysis). That single factor (a rescue) serves the lane and gives its status until the lane's
 // next numeric phase; every other lane is SUCCESS. On a uniform batch, numeric phases and solves
@@ -881,11 +885,11 @@ inline bool ZeroFills(const Analysis& a, const Slot& slot) {
     return !DoublePrecision(slot.dtype);
 }
 
-// The refinement steps of a status solve of ``slot`` (a batch tile's, or a symmetric indefinite
-// side's): none, except on a downcast factor, which takes its solves' steps. Unrefined, a
-// downcast factor solves to about single precision (relative error 5e-8 on 2-D
-// convection-diffusion grids, 1e-3 on the DFN iteration matrix), so its lanes would miss the
-// suspect bound of the batch verdict and be factored again alone.
+// The refinement steps of the status solve of a symmetric indefinite side: none, except on a
+// downcast factor, which takes its solves' steps. Unrefined, a downcast factor solves to about
+// single precision (relative error 5e-8 on 2-D convection-diffusion grids, 1e-3 on the DFN
+// iteration matrix), so it would miss the bound of its verdict. (A batch tile's status solve
+// takes its solves' steps whatever the factor, RefinementSteps.)
 inline int StatusRefinementSteps(const Analysis& a, const Slot& slot) {
     return Downcast(a, slot) ? RefinementSteps(a, slot) : 0;
 }
@@ -2428,25 +2432,28 @@ double UnitRoundoff(cudaDataType_t dtype) {
 // its largest pivot after equilibration, so sixteen keeps an eightfold margin on both sides.
 constexpr double kSingularPivotRoundoffs = 16.0;
 
-// A batch lane whose smallest pivot is at most this ratio of its largest is factored again
-// alone with matching: the square root of the unit roundoff. Batches run without matching, so
-// a badly scaled regular lane shows a tiny pivot (a row scaled by 1e-20 gave a ratio of 1e-20
-// and a wrong finite solution, measured) that a matched factor equilibrates away; above this
-// ratio the batch factor serves the lane.
-// DIFF_SOUP_CUDSS_BATCH_SUSPECT (experimental, read once per process) replaces that ratio by its
-// value, for both layouts (the stacked pivot ratio and the uniform status-solve error bound);
-// 0 leaves only zero and non-finite pivots and non-finite status errors suspect. A model whose
-// iteration matrix has pivots spread past the square root of the unit roundoff otherwise runs
-// every lane alone on its rescue.
-double BatchSuspectRatio(cudaDataType_t dtype) {
-    static const double override_ratio = [] {
-        const char* env = std::getenv("DIFF_SOUP_CUDSS_BATCH_SUSPECT");
-        if (env == nullptr || *env == '\0') return -1.0;
-        char* end = nullptr;
-        const double v = std::strtod(env, &end);
-        return (end != env && v >= 0.0) ? v : -1.0;
-    }();
-    return override_ratio >= 0.0 ? override_ratio : std::sqrt(UnitRoundoff(dtype));
+// A batch lane whose status solve leaves a backward error (status_kernels.h,
+// QueueProbeBackwardErrors) above this bound is factored again alone with matching: the machine
+// epsilon (twice the unit roundoff) to the power 3/4, 1.8e-12 in float64 and 6.4e-6 in float32,
+// the bound diff-soup's joint solve (optimization/inference/hierarchical/_level_solve.py) holds
+// a direct solve to, measured the same way. Batches run without matching, so a lane's factor may
+// be unstable (an ill-placed small pivot, a growing factor) where a matched one is not, and its
+// residual is then many roundoffs of its terms. The ratio of the smallest to the largest pivot
+// says nothing of that. Cell 28's iteration matrix (64 crystals, 6,500 rows) spreads a batch
+// factor's pivots over 21 to 24 decades because its rows and unknowns differ in scale (entries
+// up to 9e14), so all 236 of its lanes dumped from a batch fell below a bound on that ratio at
+// the square root of the unit roundoff; yet on those lanes the batch factor's status solve left
+// backward errors of at most 1.7e-16 (2.7e-16 for a matched factor of each lane alone; measured
+// on the 12 GB card, cuDSS 1.0.0.35, 2026-12-08).
+// Measured row by row instead (the largest ratio of a row's residual to its terms), the same
+// solves left 5e-11 (batch) and 1.2e-10 (alone) in the median: an unrefined LU does not reach a
+// few roundoffs in every row of such a matrix, matched or not, so that measure cannot tell a
+// stable factor from an unstable one.
+// A factor stored downcast to float32 takes the float32 bound: refined (ir_nsteps), its solves
+// reach the float64 bound anyway, and unrefined they cannot, matched or not.
+double BatchBackwardErrorBound(const Analysis& a, const Slot& slot) {
+    const cudaDataType_t stored = Downcast(a, slot) ? CUDA_R_32F : slot.dtype;
+    return std::pow(2.0 * UnitRoundoff(stored), 0.75);
 }
 
 // A symmetric indefinite factor whose status solve misses x* by more than this fraction of x*'s
@@ -3506,61 +3513,66 @@ ffi::Error TileNumericPhase(Registry& reg, const Slot& slot, BatchTile& tile,
     return ffi::Error::Success();
 }
 
-// The status solve of the lanes `on` marks (see "Batch sides"): the right-hand sides
-// b_l = A_l x* of every lane into the side's scratch, one masked solve per tile that holds such
-// a lane into the side's scratch solution, the errors x_l - x*, and one scan of every lane's
-// values and errors read back with one wait into `scan` (whether the values and the errors are
-// finite, and the largest error magnitude). The status solve runs without iterative refinement,
-// which would double its cost (2.0 against 1.0 ms for 16 lanes of 10,000 rows, measured on an
-// RTX 4070 Ti with cuDSS 1.0.0.35) and only shrinks errors that already lie far below the suspect
-// bound; a downcast factor's status solve refines as its solves do (StatusRefinementSteps).
-ffi::Error StatusSolve(Registry& reg, Slot& slot, BatchSide& side, const std::vector<uint8_t>& on,
-                       cudaStream_t stream, std::vector<LaneScan>* scan) {
+// One status solve of `tile` (its mask as it stands) from the side's scratch right-hand sides
+// into its scratch solution, with the refinement the tile's own solves take (RefinementSteps:
+// none for a float64 factor by default), so that it measures the accuracy those solves have.
+ffi::Error TileStatusSolve(Registry& reg, const Slot& slot, BatchTile& tile, cudaStream_t stream) {
+    CONTRACT_TRY(SetTileSolveMode(tile, CUDSS_SOLVE_MODE_NORMAL));
+    cudssStatus_t solved = CUDSS_STATUS_SUCCESS;
+    CONTRACT_TRY(ExecuteOnHandle(slot, stream, CUDSS_PHASE_SOLVE, tile.config, tile.data, tile.A,
+                                 tile.x_scratch, tile.b_scratch, &solved));
+    CONTRACT_CUDSS(solved, "cudssExecute status solve of a batched factor");
+    ++reg.stats.status_solves;
+    return ffi::Error::Success();
+}
+
+// The backward errors of the status solves in the side's scratch (every lane's b_l = A_l x* in
+// scratch_b, its solution in scratch_x) into scratch_b, and one scan of every lane's values and
+// errors read back with one wait into `scan`.
+ffi::Error ScanBackwardErrors(Registry& reg, Slot& slot, BatchSide& side, cudaStream_t stream,
+                              std::vector<LaneScan>* scan) {
     Analysis& a = *slot.analysis;
     const DevicePattern& pattern = a.On(slot.device);
-    const bool f64 = DoublePrecision(slot.dtype);
-    const bool complex = ComplexType(slot.dtype);
-    CONTRACT_CUDA(diff_soup_status::QueueProbeRightHandSides(stream, f64, pattern.offsets,
-                                                             pattern.columns, side.values, a.n,
-                                                             a.nse, side.lanes, side.scratch_b,
-                                                             complex),
+    CONTRACT_CUDA(diff_soup_status::QueueProbeBackwardErrors(
+                      stream, DoublePrecision(slot.dtype), pattern.offsets, pattern.columns,
+                      side.values, a.n, a.nse, side.lanes, side.scratch_b, side.scratch_x,
+                      ComplexType(slot.dtype)),
+                  "status solve backward error kernel");
+    return ScanLanes(reg, slot.device, stream, slot.dtype, side.values, a.nse, side.scratch_b, a.n,
+                     side.lanes, scan);
+}
+
+// The right-hand sides b_l = A_l x* of every lane of the side into its scratch_b.
+ffi::Error QueueStatusRightHandSides(Slot& slot, BatchSide& side, cudaStream_t stream) {
+    Analysis& a = *slot.analysis;
+    const DevicePattern& pattern = a.On(slot.device);
+    CONTRACT_CUDA(diff_soup_status::QueueProbeRightHandSides(
+                      stream, DoublePrecision(slot.dtype), pattern.offsets, pattern.columns,
+                      side.values, a.n, a.nse, side.lanes, side.scratch_b, ComplexType(slot.dtype)),
                   "status solve right-hand-side kernel");
+    return ffi::Error::Success();
+}
+
+// The status solve of the lanes `on` marks (see "Batch sides"): the right-hand sides
+// b_l = A_l x* of every lane into the side's scratch, one masked solve per tile that holds such
+// a lane into the side's scratch solution, each lane's backward error in place of b_l
+// (status_kernels.h, QueueProbeBackwardErrors), and one scan of every lane's values and errors
+// read back with one wait into `scan` (whether the values and the error are finite, and the error).
+ffi::Error StatusSolve(Registry& reg, Slot& slot, BatchSide& side, const std::vector<uint8_t>& on,
+                       cudaStream_t stream, std::vector<LaneScan>* scan) {
+    CONTRACT_TRY(QueueStatusRightHandSides(slot, side, stream));
     for (auto& tile_holder : side.tiles) {
         BatchTile& tile = *tile_holder;
         if (TileCount(tile, on) == 0) continue;
         CONTRACT_TRY(SetTileMask(slot, tile, &on));
-        CONTRACT_TRY(SetTileSolveMode(tile, CUDSS_SOLVE_MODE_NORMAL));
-        int ir = StatusRefinementSteps(a, slot);
-        const int ir_steps = RefinementSteps(a, slot);
-        if (ir_steps != ir) {
-            CONTRACT_CUDSS(cudssConfigSet(tile.config, CUDSS_CONFIG_IR_N_STEPS, &ir, sizeof(ir)),
-                           "cudssConfigSet ir_nsteps of a batched factor's status solve");
-        }
-        cudssStatus_t solved = CUDSS_STATUS_SUCCESS;
-        CONTRACT_TRY(ExecuteOnHandle(slot, stream, CUDSS_PHASE_SOLVE, tile.config, tile.data,
-                                     tile.A, tile.x_scratch, tile.b_scratch, &solved));
-        if (ir_steps != ir) {
-            ir = ir_steps;
-            CONTRACT_CUDSS(cudssConfigSet(tile.config, CUDSS_CONFIG_IR_N_STEPS, &ir, sizeof(ir)),
-                           "cudssConfigSet ir_nsteps of a batched factor");
-        }
-        CONTRACT_CUDSS(solved, "cudssExecute status solve of a batched factor");
-        ++reg.stats.status_solves;
+        CONTRACT_TRY(TileStatusSolve(reg, slot, tile, stream));
     }
-    CONTRACT_CUDA(diff_soup_status::QueueProbeErrors(stream, f64, side.scratch_x, a.n, side.lanes,
-                                                     complex),
-                  "status solve error kernel");
-    return ScanLanes(reg, slot.device, stream, slot.dtype, side.values, a.nse, side.scratch_x, a.n,
-                     side.lanes, scan);
+    return ScanBackwardErrors(reg, slot, side, stream, scan);
 }
 
 // Run one numeric phase (factorization, or refactorization when `refactor`) on every lane of the
 // stacked tile `tile` (`count` of them asked by the request; the others are factored again from
-// the values their copies hold), then copy the factor's diagonal (CUDSS_DATA_DIAG, every lane's n
-// entries in row order, lane after lane) into the side's scratch solution vectors at the tile's
-// lanes. cuDSS reports the diagonal of a stacked factor in the rows' original order, lane l at
-// rows [l * n, (l + 1) * n) (measured with cuDSS 1.0.0.35: lanes that are powers of two times
-// one lane gave exactly those multiples of its diagonal, seeded and cold).
+// the values their copies hold).
 ffi::Error StackedTilePhase(Registry& reg, const Slot& slot, BatchSide& side, BatchTile& tile,
                             int64_t count, bool refactor, cudaStream_t stream) {
     const cudssPhase_t phase = refactor ? CUDSS_PHASE_REFACTORIZATION : CUDSS_PHASE_FACTORIZATION;
@@ -3576,24 +3588,23 @@ ffi::Error StackedTilePhase(Registry& reg, const Slot& slot, BatchSide& side, Ba
     ++reg.stats.batched_factorizations;
     reg.stats.lanes_factored += tile.lanes;
     reg.stats.lanes_factored_unasked += tile.lanes - count;
-    const size_t lane_bytes = static_cast<size_t>(slot.analysis->n) * slot.value_size;
-    const size_t bytes = static_cast<size_t>(tile.lanes) * lane_bytes;
-    void* target =
-        static_cast<char*>(side.scratch_x) + static_cast<size_t>(tile.first) * lane_bytes;
-    size_t written = 0;
-    CONTRACT_TRY(HandleEnter(slot, stream));
-    const cudssStatus_t read =
-        cudssDataGet(slot.handle, tile.data, CUDSS_DATA_DIAG, target, bytes, &written);
-    CONTRACT_TRY(HandleLeave(slot, stream));
-    CONTRACT_CUDSS(read, "cudssDataGet diag of a batched factor");
-    if (written != bytes) {
-        return ffi::Error(ffi::ErrorCode::kInternal,
-                          "cuDSS wrote " + std::to_string(written) +
-                              " bytes for the diagonals of a batched factor's " +
-                              std::to_string(tile.lanes) + " lanes; they take " +
-                              std::to_string(bytes) + " bytes.");
-    }
     return ffi::Error::Success();
+}
+
+// The status solve of the stacked tiles `run` marks (see "Batch sides"): the right-hand sides
+// b_l = A_l x* of every lane into the side's scratch, one solve of each such tile (all its lanes;
+// a stacked tile has no mask) into the side's scratch solution, and the backward errors of every
+// lane scanned into `scan` with one wait (ScanBackwardErrors). A lane of a tile that did not run
+// keeps stale scratch; its entry of `scan` means nothing.
+ffi::Error StackedStatusSolve(Registry& reg, Slot& slot, BatchSide& side,
+                              const std::vector<uint8_t>& run, cudaStream_t stream,
+                              std::vector<LaneScan>* scan) {
+    CONTRACT_TRY(QueueStatusRightHandSides(slot, side, stream));
+    for (size_t t = 0; t < side.tiles.size(); ++t) {
+        if (!run[t]) continue;
+        CONTRACT_TRY(TileStatusSolve(reg, slot, *side.tiles[t], stream));
+    }
+    return ScanBackwardErrors(reg, slot, side, stream, scan);
 }
 
 // The numeric phases and lane statuses of a stacked batch side, for FactorBatchSide (whose
@@ -3602,14 +3613,12 @@ ffi::Error StackedTilePhase(Registry& reg, const Slot& slot, BatchSide& side, Ba
 // `refactorization` asks for it and the tile holds a factorization of every lane, the
 // factorization otherwise. A lane the request did not mark is factored from the values its copy
 // holds, which are the values of its factor, so it keeps its factor's matrix, its status and its
-// generation. One device pass over the lanes' values and diagonals, read back once, then
-// settles the marked lanes by the rule the factor diagonal gives a batch: non-finite values are
-// NONFINITE; a diagonal with a non-finite or a zero entry, or whose smallest magnitude is at most
-// the square root of the unit roundoff times its largest (BatchSuspectRatio), is suspect; every
-// other marked lane is SUCCESS. An unmarked lane that its tile served with SUCCESS is checked by
-// the same rule and treated as suspect if it fails it. A tile whose refactorization left a lane
-// suspect is factored afresh and scanned again, and a lane still suspect is factored again alone
-// on its rescue side, whose status it takes. No status solve runs.
+// generation. One status solve of those tiles then settles the marked lanes by the batch rule
+// (BatchBackwardErrorBound): non-finite values are NONFINITE; a non-finite backward error or one
+// above the bound is suspect; every other marked lane is SUCCESS. An unmarked lane that its tile
+// served with SUCCESS is checked by the same rule and treated as suspect if it fails it. A tile
+// whose refactorization left a lane suspect is factored afresh and solved again, and a lane
+// still suspect is factored again alone on its rescue side, whose status it takes.
 ffi::Error FactorStackedSide(Registry& reg, Slot& slot, BatchSide& side,
                              const std::vector<uint8_t>& on, bool refactorization,
                              cudaStream_t stream, int64_t* phases) {
@@ -3618,6 +3627,7 @@ ffi::Error FactorStackedSide(Registry& reg, Slot& slot, BatchSide& side,
     const size_t vs = slot.value_size;
     const size_t lane_bytes = static_cast<size_t>(a.nse) * vs;
     std::vector<uint8_t> ran(static_cast<size_t>(lanes), 0);
+    std::vector<uint8_t> ran_tile(side.tiles.size(), 0);
     std::vector<uint8_t> refactored_tile(side.tiles.size(), 0);
     for (size_t t = 0; t < side.tiles.size(); ++t) {
         BatchTile& tile = *side.tiles[t];
@@ -3629,6 +3639,7 @@ ffi::Error FactorStackedSide(Registry& reg, Slot& slot, BatchSide& side,
         }
         CONTRACT_TRY(StackedTilePhase(reg, slot, side, tile, count, refactor, stream));
         ++*phases;
+        ran_tile[t] = 1;
         refactored_tile[t] = refactor ? 1 : 0;
         for (int64_t i = 0; i < tile.lanes; ++i) {
             side.factored[tile.first + i] = 1;
@@ -3636,8 +3647,7 @@ ffi::Error FactorStackedSide(Registry& reg, Slot& slot, BatchSide& side,
         }
     }
     std::vector<LaneScan> scan;
-    CONTRACT_TRY(ScanLanes(reg, slot.device, stream, slot.dtype, side.values, a.nse,
-                           side.scratch_x, a.n, lanes, &scan));
+    CONTRACT_TRY(StackedStatusSolve(reg, slot, side, ran_tile, stream, &scan));
     std::vector<uint8_t> finite(static_cast<size_t>(lanes), 1);
     for (int64_t l = 0; l < lanes; ++l) {
         if (!on[l] || scan[l].values_finite) continue;
@@ -3645,7 +3655,7 @@ ffi::Error FactorStackedSide(Registry& reg, Slot& slot, BatchSide& side,
         side.status[l] = kNonfinite;
         ++reg.stats.nonfinite;
     }
-    const double threshold = BatchSuspectRatio(slot.dtype);
+    const double bound = BatchBackwardErrorBound(a, slot);
     // An unmarked lane is checked when its tile ran and the tile's factor served it.
     std::vector<uint8_t> checked(static_cast<size_t>(lanes), 0);
     for (int64_t l = 0; l < lanes; ++l) {
@@ -3654,29 +3664,32 @@ ffi::Error FactorStackedSide(Registry& reg, Slot& slot, BatchSide& side,
     }
     const auto suspect = [&](int64_t l) {
         const LaneScan& d = scan[l];
-        return checked[l] != 0 &&
-               (!d.finite || d.smallest == 0.0 || d.smallest <= threshold * d.largest);
+        return checked[l] != 0 && !(d.finite && d.largest <= bound);
     };
     // A refactorization that left a lane suspect kept a pivot sequence that no longer serves:
-    // that tile is factored afresh.
+    // that tile is factored afresh and solved again.
+    std::vector<uint8_t> again(side.tiles.size(), 0);
+    bool any_again = false;
     for (size_t t = 0; t < side.tiles.size(); ++t) {
         if (!refactored_tile[t]) continue;
         BatchTile& tile = *side.tiles[t];
-        bool any = false;
-        for (int64_t i = 0; i < tile.lanes; ++i) any = any || suspect(tile.first + i);
-        if (!any) continue;
+        for (int64_t i = 0; i < tile.lanes; ++i) again[t] = again[t] || suspect(tile.first + i);
+        if (!again[t]) continue;
+        any_again = true;
         CONTRACT_TRY(StackedTilePhase(reg, slot, side, tile, TileCount(tile, on), false, stream));
         ++*phases;
-        std::vector<LaneScan> again;
-        CONTRACT_TRY(ScanLanes(reg, slot.device, stream, slot.dtype, nullptr, 0,
-                               static_cast<char*>(side.scratch_x) +
-                                   static_cast<size_t>(tile.first) * static_cast<size_t>(a.n) * vs,
-                               a.n, tile.lanes, &again));
-        for (int64_t i = 0; i < tile.lanes; ++i) {
-            LaneScan& d = scan[tile.first + i];
-            d.finite = again[i].finite;
-            d.smallest = again[i].smallest;
-            d.largest = again[i].largest;
+    }
+    if (any_again) {
+        std::vector<LaneScan> rescan;
+        CONTRACT_TRY(StackedStatusSolve(reg, slot, side, again, stream, &rescan));
+        for (size_t t = 0; t < side.tiles.size(); ++t) {
+            if (!again[t]) continue;
+            const BatchTile& tile = *side.tiles[t];
+            for (int64_t i = 0; i < tile.lanes; ++i) {
+                LaneScan& d = scan[tile.first + i];
+                d.finite = rescan[tile.first + i].finite;
+                d.largest = rescan[tile.first + i].largest;
+            }
         }
     }
     for (int64_t l = 0; l < lanes; ++l) {
@@ -3832,8 +3845,8 @@ ffi::Error SolveStackedTile(Registry& reg, Slot& slot, BatchSide& side, BatchTil
 // over its marked lanes (CUDSS_DATA_UBATCH_MASK): the refactorization when `refactorization`
 // asks for it and the tile holds a factorization of every one of them, the factorization
 // otherwise. A status solve then settles each marked lane: a lane with non-finite values is
-// NONFINITE; a lane whose status solve error is non-finite, or larger than the square root of the
-// unit roundoff times the largest entry of x*, is suspect. Suspect lanes that a refactorization
+// NONFINITE; a lane whose status solve leaves a non-finite backward error, or one above
+// BatchBackwardErrorBound, is suspect. Suspect lanes that a refactorization
 // left so are factored afresh (one masked factorization of those lanes per tile) and solved
 // again. A lane still suspect is factored again alone on its rescue side (a single side with
 // matching), whose status it takes; every other marked lane is SUCCESS. A batch that runs lane
@@ -3927,7 +3940,7 @@ ffi::Error FactorBatchSide(Registry& reg, Slot& slot, BatchSide& side, const Raw
         side.status[l] = kNonfinite;
         ++reg.stats.nonfinite;
     }
-    const double bound = BatchSuspectRatio(slot.dtype) * diff_soup_status::kProbeSolutionLargest;
+    const double bound = BatchBackwardErrorBound(a, slot);
     const auto suspect = [&](int64_t l) {
         const LaneScan& s = scan[l];
         return on[l] != 0 && finite[l] != 0 && !(s.finite && s.largest <= bound);
