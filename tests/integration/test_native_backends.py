@@ -408,3 +408,72 @@ def test_cudss_engines_factor_once_per_setup_and_replay_exactly(engine, dae):
     if not dae:
         assert delta["factorizations"] - touch == delta["transposed_solves"] == int(attempts)
     assert delta["cold_analyses"] + delta["seeded_analyses"] == touch
+
+
+def _closed_chain(n=6):
+    """``(problem, y0)``: ``u_i' = -k u_i + v_i / 10`` on ``n`` cells, ``0 = v_i - u_i^2 - (v_{i-2}
+    + v_{i-1} + v_{i+1} + v_{i+2}) / 8`` with ``-lam`` in row ``v_1``, and a global ``lam`` closed by
+    ``0 = v_3 - g``, ``theta = (k, g)``. The closing row has one entry and a zero diagonal and the
+    global's column one entry, as cell 28's are; the start is off the algebraic rows."""
+    u, v, lam = np.arange(n), n + np.arange(n), 2 * n
+    near = [(i, j) for i in range(n) for j in range(i - 2, i + 3) if 0 <= j < n]
+    pairs = [(i, i) for i in u] + [(i, n + i) for i in u] + [(n + i, i) for i in u]
+    pairs += [(n + i, n + j) for i, j in near] + [(n + 1, lam), (lam, n + 3)]
+    rows, cols = (np.asarray(axis, np.int32) for axis in zip(*pairs))
+
+    def rhs(t, y, th, control):
+        uu, vv, padded = y[:n], y[n:lam], jnp.pad(y[n:lam], 2)
+        near_sum = padded[:n] + padded[1 : n + 1] + padded[3 : n + 3] + padded[4:]
+        f_v = (vv - uu**2 - near_sum / 8.0).at[1].add(-y[lam])
+        return jnp.concatenate([-th[0] * uu + vv / 10.0, f_v, (vv[3] - th[1])[None]])
+
+    problem = ds.MassProblem(
+        rhs=rhs,
+        mass=ds.MassOperator.sparse(u, u, np.ones(n), n=lam + 1),
+        structure=ds.DAEStructure(
+            differential_vars=np.arange(lam + 1) < n,
+            partitions=(("state", 0, lam), ("global", lam, lam + 1)),
+        ),
+        rhs_sparsity=SparseTopology(rows=rows, cols=cols, n_dofs=lam + 1),
+    )
+    return problem, jnp.concatenate([jnp.linspace(0.5, 1.0, n), jnp.zeros(n + 1)])
+
+
+@pytest.mark.requires_cudss
+def test_cudss_batches_the_derivative_solves_of_a_closing_row_with_a_zero_diagonal():
+    """Four lanes of a DAE whose global is closed by a row with a zero diagonal, differentiated in
+    forward mode under vmap on cuDSS: the consistent start's and every accepted step's derivative
+    solves stay in the batch (no lane is factored again alone), and the derivatives equal the
+    dense backend's lane by lane. A batch factor runs without matching, so a factor of the whole
+    bordered matrix meets the zero pivot of the closing row in every lane; the solves eliminate
+    the global last, by its Schur complement, as the corrector does."""
+    from diff_soup.linear import CuDSS
+
+    problem, y0 = _closed_chain()
+    thetas = jnp.asarray([[0.4, 1.2], [0.5, 1.1], [0.6, 1.3], [0.7, 1.0]])
+
+    def end(th, linear):
+        solution = ds.pdesolve(
+            problem,
+            ds.JNDF.stock(linear=linear, **_FINE),
+            (0.0, 0.5),
+            y0,
+            theta=th,
+            saveat=ds.SaveAt(t1=True),
+            consistent_ic=True,
+            max_steps=2000,
+        )
+        return jnp.concatenate([solution.ys[-1], solution.lambdas[-1]])
+
+    program = jax.jit(jax.vmap(jax.jacfwd(lambda th: end(th, "cudss"))))
+    jax.block_until_ready(program(thetas))
+    before = CuDSS.contract_stats()
+    slopes = jax.block_until_ready(program(thetas))
+    after = CuDSS.contract_stats()
+    assert after["batched_factorizations"] > before["batched_factorizations"]
+    assert after["lane_rescues"] - before["lane_rescues"] == 0
+    dense = jax.jit(jax.jacfwd(lambda th: end(th, "dense")))
+    reference = np.stack([np.asarray(dense(th)) for th in thetas])
+    # measured 4.5e-13 of the largest derivative against the dense backend (same steps), RTX 4070 Ti,
+    # cuDSS 1.0.0, 2026-12-09; KLU 5.4e-13 on processors
+    np.testing.assert_allclose(slopes, reference, rtol=0, atol=1e-9 * np.abs(reference).max())

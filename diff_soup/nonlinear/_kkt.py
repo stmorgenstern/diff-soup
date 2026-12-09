@@ -14,7 +14,10 @@ by way of this module:
 * [RouteFactor][diff_soup.nonlinear._kkt.RouteFactor] factors one matrix on a
   route, in the orientation the caller names (``"A"`` for the matrix,
   ``"AT"`` for its transpose), and serves its solves in both orientations
-  from that one factorization.
+  from that one factorization. On a route whose plan declares a ``border``
+  (the trailing rows and columns of bordered globals) it factors the leading
+  block only and eliminates the border last by its Schur complement, so a
+  closing row with a zero diagonal never reaches the backend's factorization.
 * [transposable_solve][diff_soup.nonlinear._kkt.transposable_solve] is the
   solve of the implicit-function derivative rules: linear in its right-hand
   side, it factors the matrix for a forward tangent and factors the
@@ -129,12 +132,19 @@ class LinearPlan:
         precision: The [Precision][diff_soup.Precision] policy (its solve
             mode selects reduced-precision factors), or ``None`` for full
             precision.
+        border: The number of trailing rows and columns of the topology that
+            belong to bordered globals (their closing rows and their
+            columns). A route of an exact backend factors only the leading
+            block and eliminates the border last, by its dense Schur
+            complement (see [RouteFactor][diff_soup.nonlinear._kkt.RouteFactor]).
+            ``0`` (the default) factors the whole matrix.
     """
 
     topology: SparseTopology
     layout: Any = None
     options: tuple = ()
     precision: Any = None
+    border: int = 0
 
 
 @dataclasses.dataclass(frozen=True)
@@ -170,6 +180,12 @@ class LinearRoute:
             consumer that reads each solve's convergence report;
             [RouteFactor][diff_soup.nonlinear._kkt.RouteFactor], whose
             consumers need an exact inverse, refuses it.
+        border: The number of trailing bordered-global rows and columns the
+            route eliminates last by their Schur complement; ``full`` and
+            ``reduced`` then analyse the leading block only. ``0`` for a
+            route that factors the whole matrix.
+        whole: The pattern of the whole matrix when ``border`` is positive
+            (the values a route factor takes are on it), else ``None``.
     """
 
     full: Optional[Analysis]
@@ -181,6 +197,102 @@ class LinearRoute:
     residual_gate: bool = True
     adjoint_target: Optional[float] = None
     exact: bool = True
+    border: int = 0
+    whole: Optional[SparseTopology] = None
+
+
+@dataclasses.dataclass(frozen=True, eq=False)
+class _Border:
+    """The index maps that split a bordered pattern into its leading block and its border.
+
+    For a pattern of ``n`` unknowns whose last ``m`` rows and columns are the
+    border: ``lead`` is the pattern of the leading ``n - m`` block (Dirichlet
+    rows kept), ``lead_take`` the positions of its entries among the whole
+    pattern's; ``b_*``, ``c_*`` and ``d_*`` the positions, rows and columns of
+    the entries of the coupling column block ``B`` (leading rows, border
+    columns; Dirichlet rows dropped, as the operator drops them), the coupling
+    row block ``C`` (border rows, leading columns) and the border block ``D``.
+    """
+
+    n_lead: int
+    m: int
+    lead: SparseTopology
+    lead_take: np.ndarray
+    b_take: np.ndarray
+    b_rows: np.ndarray
+    b_cols: np.ndarray
+    c_take: np.ndarray
+    c_rows: np.ndarray
+    c_cols: np.ndarray
+    d_take: np.ndarray
+    d_rows: np.ndarray
+    d_cols: np.ndarray
+
+    def blocks(self, values: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+        """The dense ``B`` ``(n - m, m)``, ``C`` ``(m, n - m)`` and ``D`` ``(m, m)`` of ``values``."""
+        dtype = values.dtype
+        b = jnp.zeros((self.n_lead, self.m), dtype).at[self.b_rows, self.b_cols].add(
+            values[self.b_take]
+        )
+        c = jnp.zeros((self.m, self.n_lead), dtype).at[self.c_rows, self.c_cols].add(
+            values[self.c_take]
+        )
+        d = jnp.zeros((self.m, self.m), dtype).at[self.d_rows, self.d_cols].add(
+            values[self.d_take]
+        )
+        return b, c, d
+
+
+@functools.lru_cache(maxsize=64)
+def _border_of(whole: SparseTopology, m: int) -> _Border:
+    """The [_Border][diff_soup.nonlinear._kkt._Border] maps of ``whole`` with ``m`` border rows.
+
+    Raises:
+        ValueError: If ``m`` is not between 1 and ``n - 1``, or a Dirichlet row
+            lies in the border.
+    """
+    n = int(whole.n_dofs)
+    if not 0 < m < n:
+        raise ValueError(
+            f"A bordered route needs between 1 and n - 1 = {n - 1} border rows; got {m}."
+        )
+    n_lead = n - m
+    rows = np.asarray(whole.rows, dtype=np.int64)
+    cols = np.asarray(whole.cols, dtype=np.int64)
+    bc = None if whole.bc_indices is None else np.asarray(whole.bc_indices, dtype=np.int64)
+    if bc is not None and bc.size and bool(np.any(bc >= n_lead)):
+        raise ValueError(
+            "A bordered route keeps Dirichlet rows in its leading block only; rows "
+            f"{sorted(int(i) for i in bc[bc >= n_lead])} lie in the last {m} rows."
+        )
+    in_rows, in_cols = rows < n_lead, cols < n_lead
+    lead_take = np.flatnonzero(in_rows & in_cols)
+    lead = SparseTopology(
+        rows=rows[lead_take].astype(np.int32),
+        cols=cols[lead_take].astype(np.int32),
+        n_dofs=n_lead,
+        bc_indices=None if bc is None or bc.size == 0 else bc.astype(np.int32),
+    )
+    b_mask = in_rows & ~in_cols
+    if bc is not None and bc.size:
+        b_mask &= ~np.isin(rows, bc)
+    c_mask, d_mask = ~in_rows & in_cols, ~in_rows & ~in_cols
+    take = [np.flatnonzero(mask) for mask in (b_mask, c_mask, d_mask)]
+    return _Border(
+        n_lead=n_lead,
+        m=m,
+        lead=lead,
+        lead_take=lead_take,
+        b_take=take[0],
+        b_rows=rows[take[0]],
+        b_cols=cols[take[0]] - n_lead,
+        c_take=take[1],
+        c_rows=rows[take[1]] - n_lead,
+        c_cols=cols[take[1]],
+        d_take=take[2],
+        d_rows=rows[take[2]] - n_lead,
+        d_cols=cols[take[2]] - n_lead,
+    )
 
 
 def _rung(dtype: Any) -> str:
@@ -217,7 +329,9 @@ def linear_route(
     solutions to double precision. An inexact backend is accepted and
     recorded in the route's ``exact`` field: a consumer that reads every
     solve's convergence report may use it, while
-    [RouteFactor][diff_soup.nonlinear._kkt.RouteFactor] refuses it.
+    [RouteFactor][diff_soup.nonlinear._kkt.RouteFactor] refuses it. A plan
+    with a ``border`` on an exact backend gives a route whose analyses are of
+    the leading block, with the whole pattern in ``whole``.
 
     Args:
         backend: The configured [LinearSolver][diff_soup.linear.LinearSolver],
@@ -236,6 +350,7 @@ def linear_route(
     policy = None
     reduced_declared = False
     symmetric = spd = False
+    border = 0
     if isinstance(analysis, Analysis):
         backend = analysis.backend
         topology = analysis.topology
@@ -248,6 +363,7 @@ def linear_route(
         layout = getattr(analysis, "layout", None)
         options = dict(getattr(analysis, "options", ()) or ())
         policy = getattr(analysis, "precision", None)
+        border = int(getattr(analysis, "border", 0) or 0)
     else:
         if topology is None:
             raise ValueError(
@@ -259,6 +375,15 @@ def linear_route(
     if backend is None:
         backend = Dense()
     exact = bool(backend.is_exact)
+    whole = None
+    if border and exact and getattr(backend, "pattern_matvec", None) is None:
+        # The backend factors the leading block; the border is eliminated last
+        # (RouteFactor). A backend whose values describe more than the pattern's
+        # entries (its own pattern_matvec) and an inexact backend keep the whole
+        # matrix.
+        whole, topology = topology, _border_of(topology, border).lead
+    else:
+        border = 0
     settings = {key: options.pop(key) for key in _POLICY_OPTIONS if key in options}
     if options.get("ir_nsteps") == 0 and type(backend).backend_name != "cudss":
         # No native refinement steps: vacuous on a backend that has none.
@@ -275,7 +400,7 @@ def linear_route(
     if reduced_declared and rung == "fp64":
         mode = "fp32_ir"
     if rung == "fp32" or mode not in _REDUCED_MODES:
-        return LinearRoute(full=full, exact=exact)
+        return LinearRoute(full=full, exact=exact, border=border, whole=whole)
     adjoint_tol = getattr(policy, "adjoint_ir_tol", None)
     return LinearRoute(
         full=full,
@@ -287,6 +412,8 @@ def linear_route(
         residual_gate=str(settings.get("fp32_residual_gate", "auto")) != "outer",
         adjoint_target=None if adjoint_tol is None else float(adjoint_tol),
         exact=exact,
+        border=border,
+        whole=whole,
     )
 
 
@@ -433,12 +560,30 @@ class RouteFactor:
     for its solves: each of them follows the factorization through the
     factor's handle, and solves on one factor may run in any order.
 
+    On a route with a border (``route.border`` trailing rows and columns of
+    bordered globals, the values on ``route.whole``), the operator is
+    ``M = [[L, B], [C, D]]`` in the orientation held (``L`` the leading
+    block). Only ``L`` is factored, on the backend, as a route factor of its
+    own; ``W = L^-1 B`` (one solve of the border's columns) and the dense
+    Schur complement ``S = D - C W`` are formed once, and every solve
+    eliminates the border last: ``M x = b`` is ``y = L^-1 b_L``,
+    ``S x_D = b_D - C y``, ``x_L = y - W x_D``; ``M^T x = b`` is
+    ``S^T x_D = b_D - W^T b_L``, ``x_L = L^-T (b_L - C^T x_D)``. One solve
+    with ``L`` per call, in either orientation. This is the elimination the
+    corrector applies to a system with bordered globals (see
+    [kkt_solve][diff_soup.nonlinear._kkt.kkt_solve]), with no Tikhonov term:
+    a singular ``S`` gives a non-finite solve. A batch factor that cannot
+    pivot (cuDSS's batches run without matching) then never meets the zero
+    diagonal of a closing row: the border's last pivot is ``S``.
+
     Attributes:
         route: The [LinearRoute][diff_soup.nonlinear._kkt.LinearRoute].
-        values: The matrix values on the route's pattern.
+        values: The matrix values on the route's pattern (on ``route.whole``
+            for a bordered route).
         orientation: ``"A"`` or ``"AT"``, the operator ``M`` the factor holds.
         factor: The contract [Factor][diff_soup.linear.Factor] (single
-            precision on a reduced route).
+            precision on a reduced route; of the leading block on a bordered
+            route).
     """
 
     def __init__(self, route: LinearRoute, values: Any, *, orientation: str = "A"):
@@ -468,10 +613,51 @@ class RouteFactor:
         self.route = route
         self.values = values
         self.orientation = orientation
+        self.lead = None
+        if route.border:
+            border = _border_of(route.whole, route.border)
+            self.n = int(route.whole.n_dofs)
+            self.lead = RouteFactor(
+                dataclasses.replace(route, border=0, whole=None),
+                values[border.lead_take],
+                orientation=orientation,
+            )
+            self.factor = self.lead.factor
+            b, c, d = border.blocks(values)
+            if orientation == "AT":
+                b, c, d = c.T, b.T, d.T
+            # The border's columns solved with the leading block (W = L^-1 B),
+            # in the precision the route's other solves reach.
+            w = _cast_like(self.lead.solve(b.T), b).T
+            self._c, self._w = c, w
+            self._schur = d - c @ w
+            return
         self.n = int(route.full.n)
         working = route.full if route.reduced is None else route.reduced
         held = values if route.reduced is None else values.astype(rung_dtype("fp32", values.dtype))
         self.factor = factor(working, held, ctx=_context_for(working), orientation=orientation)
+
+    def _bordered_solve(self, b: Any, transpose: bool, lead_solve: Any) -> jax.Array:
+        """``M x = b`` (or ``M^T x = b``) by the leading factor and the Schur complement.
+
+        ``lead_solve(rhs, transpose=...)`` solves with the leading block; one
+        call per solve. ``b`` is ``(n,)`` or ``(nrhs, n)``.
+        """
+        b = jnp.asarray(b)
+        n_lead = self.n - int(self.route.border)
+        dtype = jnp.result_type(b, self._schur)
+        block = b if b.ndim == 2 else b[None, :]
+        b_lead, b_border = block[:, :n_lead], block[:, n_lead:].T
+        if not transpose:
+            y = _cast_like(lead_solve(b_lead, transpose=False), b_lead).astype(dtype)
+            x_border = jnp.linalg.solve(self._schur, b_border - self._c @ y.T)
+            x_lead = y - (self._w @ x_border).T
+        else:
+            x_border = jnp.linalg.solve(self._schur.T, b_border - self._w.T @ b_lead.T)
+            rhs = (b_lead - (self._c.T @ x_border).T).astype(b_lead.dtype)
+            x_lead = _cast_like(lead_solve(rhs, transpose=True), b_lead).astype(dtype)
+        x = jnp.concatenate((x_lead, x_border.T.astype(dtype)), axis=1)
+        return x if b.ndim == 2 else x[0]
 
     def solve(self, b: Any, *, transpose: bool = False) -> jax.Array:
         """Solve ``M x = b`` (or ``M^T x = b``) to the route's accuracy.
@@ -502,6 +688,8 @@ class RouteFactor:
             The solution, with the shape of ``b``.
         """
         route = self.route
+        if self.lead is not None:
+            return self._bordered_solve(b, transpose, self.lead.solve)
         if route.reduced is None:
             return solve(self.factor, b, transpose=transpose)[0]
         if route.mode == "fp32" and not route.residual_gate:
@@ -538,6 +726,8 @@ class RouteFactor:
             The solution, with the shape of ``b``.
         """
         route = self.route
+        if self.lead is not None:
+            return self._bordered_solve(b, transpose, self.lead.linear_solve)
         if route.reduced is None:
             return solve(self.factor, b, transpose=transpose)[0]
         steps = FIXED_REFINEMENT_STEPS if route.mode == "fp32_ir" else 0
@@ -587,8 +777,13 @@ class RouteFactor:
     def solves(self) -> jax.Array:
         """Boolean scalar: whether the factorization solves (a primal-only test).
 
-        It is the status of a checked solve of a constant right-hand side.
+        It is the status of a checked solve of a constant right-hand side; on
+        a bordered route, that of the leading block's factor, and a finite
+        solve with the Schur complement.
         """
+        if self.lead is not None:
+            probe = jnp.linalg.solve(self._schur, jnp.ones(self._schur.shape[:1], self._schur.dtype))
+            return jnp.logical_and(self.lead.solves(), jnp.all(jnp.isfinite(probe)))
         dtype = self.values.dtype
         _, _, report = solve_checked(self.factor, jnp.ones((self.n,), dtype=dtype))
         return report.ok
@@ -651,6 +846,20 @@ def _cast_like(x: jax.Array, like: jax.Array) -> jax.Array:
     """``x`` in the dtype of ``like`` (a solve returns its precision rung's dtype)."""
     like = jnp.asarray(like)
     return x if x.dtype == like.dtype else x.astype(like.dtype)
+
+
+@dataclasses.dataclass(frozen=True)
+class _WholePattern:
+    """The pattern of a bordered route's whole matrix, as [pattern_matvec][diff_soup.linear._phased_ad.pattern_matvec] reads it.
+
+    A bordered route's backend has no matrix-vector product of its own
+    ([linear_route][diff_soup.nonlinear._kkt.linear_route] keeps the whole
+    matrix for one that has), so the product is the pattern's gather and
+    scatter.
+    """
+
+    topology: SparseTopology
+    backend: Any = None
 
 
 def transposable_solve(
@@ -720,7 +929,8 @@ def transposable_solve(
 
     rhs = jnp.asarray(rhs)
     reverse = route if reverse_route is None else reverse_route
-    analysis = route.full
+    # The whole matrix's pattern: a bordered route's analysis is of its leading block.
+    analysis = route.full if route.whole is None else _WholePattern(route.whole)
 
     def matvec(x):
         """``A x`` on the pattern: read for its derivative along the values only."""
