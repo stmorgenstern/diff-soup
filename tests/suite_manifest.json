@@ -1,16 +1,16 @@
 {
   "budgets": {
     "test_files": 55,
-    "test_functions": 566,
-    "collected_tests": 973,
-    "source_lines": 20617
+    "test_functions": 570,
+    "collected_tests": 977,
+    "source_lines": 20811
   },
   "tier_budgets": {
     "public_api": {
       "files": 22,
-      "functions": 236,
-      "collected": 384,
-      "lines": 7549
+      "functions": 240,
+      "collected": 388,
+      "lines": 7743
     },
     "contracts": {
       "files": 23,
