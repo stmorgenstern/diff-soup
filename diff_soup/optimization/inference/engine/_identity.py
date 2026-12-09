@@ -19,7 +19,7 @@ the plan uses for it:
 | model content | the model's content key: equations, domains, boundary conditions, scales and the values their closures capture, with layout and precision folded in |
 | model structure | the solver problem's kind, unknown counts, differential mask, partitions and sparsity patterns |
 | parameter structure | leaf paths, shapes and dtypes of the parameters |
-| control rows | the direct and derived controls, and the degree of a schedule's targets when one varies in time |
+| control rows | the direct and derived controls |
 | solver | type, options, tolerances, linear backend, adjoint |
 | fitted parameters | names and count of the fitted parameters |
 | fixed-parameter shapes | leaf paths, shapes and dtypes of the parameters that are not fitted |
@@ -29,7 +29,8 @@ Parameter values, initial states, spans, sample times, targets, weights, masks,
 the numbers of a likelihood and frame counts enter the program as arguments and
 are part of no component.
 A bucket adds three sizes to the identity of its lanes, its frame class, its
-derivative width and its segment class;
+derivative width and its segment class, which also holds the target degree its
+lanes' schedules are padded to when one of their targets varies in time;
 [COMPONENTS][diff_soup.optimization.inference.engine._identity.COMPONENTS] lists all
 fourteen words in the order the plan reports them.
 
@@ -257,10 +258,6 @@ def _components(child: Any, recorder: _IdentityRecorder, links: Any = None) -> t
     seam = child._seam
     view = seam.problem
     signature = view.structural_signature
-    schedule = getattr(child, "_schedule_arrays", None)
-    # A schedule whose targets vary in time adds a leaf of their terms to the
-    # program; constant targets add none, and leave the component as it was.
-    degree = 0 if schedule is None else int(schedule.degree)
     controls = signature.control_bindings
     # A starting state computed from the parameters is part of the program.
     initial = getattr(child.initial_state, "initial", None)
@@ -284,7 +281,7 @@ def _components(child: Any, recorder: _IdentityRecorder, links: Any = None) -> t
             signature.full_topology,
         ),
         "parameter structure": signature.theta_structure,
-        "control rows": controls if not degree else (controls, ("target degree", degree)),
+        "control rows": controls,
         "solver": child.solver,
         "fitted parameters": tuple(str(name) for name in child.theta_names),
         "fixed-parameter shapes": _leaf_shapes(seam.theta_frozen),
@@ -342,12 +339,22 @@ def lane_identity(child: Any, links: Any = None) -> LaneIdentity:
     )
 
 
+def _segment_class(segments: Integral | None, degree: Integral) -> Any:
+    """The record of a bucket's segment class: its segment count, with its target degree when
+    one of its lanes' targets varies in time (so a bucket of constant targets keeps the record
+    it had before targets could vary)."""
+    if segments is None:
+        return None
+    return int(segments) if not degree else (int(segments), ("target degree", int(degree)))
+
+
 def bucket_identity(
     lane: LaneIdentity,
     *,
     frames: tuple[Integral, Sequence[Integral]],
     width: int,
     segments: Integral | None,
+    degree: Integral = 0,
 ) -> LaneIdentity:
     """The identity of a bucket: the identity of its lanes and the sizes of its program.
 
@@ -358,6 +365,11 @@ def bucket_identity(
         width: The derivative width.
         segments: The segment class, or ``None`` when the lanes follow no
             schedule.
+        degree: The target degree the lanes' schedules are padded to: the
+            largest among them, ``0`` when every target is constant. A
+            target that varies in time adds a leaf of its terms to the
+            program; a schedule with constant targets is padded with zero
+            terms.
 
     Returns:
         A [LaneIdentity][diff_soup.optimization.inference.engine._identity.LaneIdentity]
@@ -368,7 +380,7 @@ def bucket_identity(
     sizes = (
         ("frame class", (int(union), tuple(int(count) for count in streams))),
         ("derivative width", int(width)),
-        ("segment class", None if segments is None else int(segments)),
+        ("segment class", _segment_class(segments, degree)),
     )
     recorder = _IdentityRecorder()
     components = tuple(lane.components) + tuple(

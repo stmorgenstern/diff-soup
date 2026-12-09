@@ -11,7 +11,10 @@ either all follow a schedule or none does; a bucket runs through one compiled
 program per mode. Lanes whose schedules have different numbers of segments
 share a bucket: its segment class is the largest segment count among its
 lanes, and every lane's schedule is padded to it with inactive segments, which
-do not run. The plan records:
+do not run. Lanes whose schedules' targets differ in degree (a target held
+constant, one that varies in time) share a bucket too: every lane's target
+terms are padded with zero coefficients to the largest degree among its lanes,
+which adds nothing to a constant target. The plan records:
 
 - per bucket, its identity, model, lanes, owners, frame slots, derivative
   width, segment class, padding and, per mode, how its units are cut into
@@ -337,6 +340,12 @@ def _segment_count(child: Any) -> int | None:
     return None if schedule is None else int(np.shape(schedule.mode)[0])
 
 
+def _target_degree(child: Any) -> int:
+    """The target degree of an experiment's schedule: ``0`` for constant targets or none."""
+    schedule = getattr(child, "_schedule_arrays", None)
+    return 0 if schedule is None else int(schedule.degree)
+
+
 def _padding(slots: Frames, lanes: list) -> float:
     """The fraction of the frame slots the lanes leave unused."""
     total = len(lanes) * sum(slots.streams)
@@ -538,7 +547,7 @@ def build_plan(study: Any, joint: Any, *, chunk: Any = None, device: Any = None)
     Lanes of equal identity and derivative width that all follow a schedule,
     or all follow none, are cut into frame classes; each class is a bucket.
     The segment class of a bucket whose lanes follow schedules is the largest
-    segment count among them.
+    segment count among them, with the largest target degree among them.
 
     The lanes are placed by the [Layout][diff_soup.Layout] ``joint`` was
     built with: a mesh whose ``data`` axis has ``n > 1`` devices splits every
@@ -606,7 +615,7 @@ def build_plan(study: Any, joint: Any, *, chunk: Any = None, device: Any = None)
     for index, experiment in enumerate(layout.experiments):
         lanes_of.setdefault(experiment, []).append(index)
 
-    refused, groups, identities, counts = [], {}, {}, {}
+    refused, groups, identities, counts, degrees = [], {}, {}, {}, {}
     for experiment, child in enumerate(every):
         reason = lane_refusal(child)
         if reason is not None:
@@ -621,6 +630,7 @@ def build_plan(study: Any, joint: Any, *, chunk: Any = None, device: Any = None)
         identity = lane_identity(child, record)
         for index in lanes_of[experiment]:
             counts[index] = _segment_count(child)
+            degrees[index] = _target_degree(child)
             # A lane that follows a schedule runs another program than one that follows none.
             key = (identity.digest, widths[index], counts[index] is not None)
             identities.setdefault(key, identity)
@@ -643,7 +653,10 @@ def build_plan(study: Any, joint: Any, *, chunk: Any = None, device: Any = None)
     for index, (children, slots, width, identity, own) in enumerate(drafts):
         scheduled = [counts[child] for child in children if counts[child] is not None]
         segments = max(scheduled) if scheduled else None
-        full = bucket_identity(identity, frames=slots, width=width, segments=segments)
+        degree = max(degrees[child] for child in children)
+        full = bucket_identity(
+            identity, frames=slots, width=width, segments=segments, degree=degree
+        )
         buckets.append(
             Bucket(
                 index=index,

@@ -164,6 +164,142 @@ class DriverConfig:
     outputs: Any = None
 
 
+class Pause(eqx.Module):
+    """A solve that stops after a number of step attempts, and its continuation.
+
+    Passed as ``history=``. The solve runs as it would with ``history=history``
+    and stops once ``limit`` attempts are counted, unless it ended before. It
+    returns as ``Solution.history`` a
+    [PausedLoop][diff_soup.timestepping.vsvo.common.driver.PausedLoop] that holds
+    its whole step loop. A later solve of the same problem by the same solver,
+    over the same span, from the same start, with the same parameters, control
+    and save times, given that record with ``resumes`` set, continues the loop
+    where it stopped instead of starting: the two take the attempts the
+    uninterrupted solve takes. With ``resumes`` not set it starts as without a
+    record. ``resumes`` and ``limit`` may be traced, so one compiled solve
+    serves both.
+
+    Only the forward-only loop pauses: a solve differentiated in reverse mode
+    refuses the request.
+
+    Attributes:
+        history: What ``history=`` would be without the pause: ``None``,
+            ``True`` or a [SolveHistory][diff_soup.timestepping.vsvo.solution.SolveHistory].
+        record: The ``PausedLoop`` to continue, or ``None`` for a solve that
+            starts.
+        resumes: Boolean scalar: whether to continue ``record``.
+        limit: Integer scalar: the attempt count, from the start of the solve,
+            at which the loop stops.
+    """
+
+    history: Any
+    record: Any
+    resumes: Any
+    limit: Any
+
+
+class PausedLoop(eqx.Module):
+    """The step loop of a solve run under a [Pause][diff_soup.timestepping.vsvo.common.driver.Pause].
+
+    Attributes:
+        state: The array leaves of the loop's state.
+        entry: ``(first_step, ic_alg_residual_norm, start)`` of the solve's
+            start: the two statistics its continuation reports, and the state
+            it started from after its consistent initialization, in the
+            solver's units, from which a continuation's discarded start is
+            built cheaply.
+        paused: Boolean scalar: the loop stopped at its limit, neither ended nor
+            out of its step budget.
+        history: The ``Solution.history`` the solve keeps without the pause, or
+            ``None``.
+    """
+
+    state: Any
+    entry: Any
+    paused: Any
+    history: Any
+
+
+def _loop_record(state: Any) -> Any:
+    """The array leaves of a loop state; the engine's problem is static configuration."""
+    return eqx.filter(state, eqx.is_array)
+
+
+def _restored(record: Any, like: Any) -> Any:
+    """The loop state ``record`` holds, completed by the other leaves of ``like``."""
+    return eqx.combine(record, eqx.filter(like, eqx.is_array, inverse=True))
+
+
+def _start_unless_resumed(start: Any, pause: Pause) -> Any:
+    """The loop state ``start()`` builds, or the loop of ``pause.record`` where the solve resumes.
+
+    A solve that resumes runs from its record and discards its start, whose
+    consistent initialization factors the Jacobian at least once. So ``start``
+    runs in a ``jax.lax.while_loop`` of at most one turn, taken where the solve
+    starts. Under ``jax.vmap`` that loop turns when some lane starts and not at
+    all when every lane resumes; ``jax.lax.cond`` would run the start for every
+    lane at every pause. Where it does not turn, the state is the recorded
+    loop, which the step loop takes in place of the start anyway.
+    """
+    others = []
+
+    def built(turn):
+        arrays, rest = eqx.partition(start(), eqx.is_array)
+        others.append(rest)
+        arrays = jax.tree_util.tree_map(
+            lambda new, like: jax.lax.convert_element_type(new, like.dtype), arrays, turn[1]
+        )
+        return jnp.zeros((), dtype=bool), arrays
+
+    starts = jnp.logical_not(jnp.asarray(pause.resumes, dtype=bool))
+    _, arrays = jax.lax.while_loop(lambda turn: turn[0], built, (starts, pause.record.state))
+    return eqx.combine(arrays, others[-1])
+
+
+def _paused_loop(cond_fun: Any, body_fun: Any, init_state: Any, pause: Pause) -> Any:
+    """The step loop from ``init_state``, or from ``pause.record`` when it resumes, to its limit."""
+    start = init_state
+    if pause.record is not None:
+        kept = _restored(pause.record.state, init_state)
+        resumes = jnp.asarray(pause.resumes, dtype=bool)
+        start = jax.tree_util.tree_map(
+            lambda old, new: jnp.where(resumes, old, new) if eqx.is_array(new) else new,
+            kept,
+            init_state,
+        )
+    limit = jnp.asarray(pause.limit, dtype=jnp.int32)
+    return jax.lax.while_loop(
+        lambda state: jnp.logical_and(cond_fun(state), state.step < limit), body_fun, start
+    )
+
+
+def _paused_solution(
+    sol: Solution, engine: Any, cfg: Any, init_state: Any, final: Any, pause: Pause
+) -> Solution:
+    """``sol`` with its loop as ``Solution.history`` and the statistics of its start."""
+    if hasattr(engine, "state_at_entry"):
+        start = engine.state_at_entry(init_state.engine_carry)
+    else:
+        start = jnp.concatenate([init_state.y_last, init_state.lam_last])
+    entry = (sol.stats.first_step, sol.stats.ic_alg_residual_norm, start)
+    if pause.record is not None:
+        resumes = jnp.asarray(pause.resumes, dtype=bool)
+        entry = tuple(
+            jnp.where(resumes, jnp.asarray(kept, dtype=jnp.result_type(own)), own)
+            for kept, own in zip(pause.record.entry, entry)
+        )
+    record = PausedLoop(
+        state=_loop_record(final),
+        entry=entry,
+        paused=jnp.logical_and(
+            jnp.logical_not(final.done), final.step < jnp.asarray(int(cfg.max_steps), jnp.int32)
+        ),
+        history=sol.history,
+    )
+    sol = eqx.tree_at(lambda s: (s.stats.first_step, s.stats.ic_alg_residual_norm), sol, entry[:2])
+    return eqx.tree_at(lambda s: s.history, sol, record, is_leaf=lambda leaf: leaf is None)
+
+
 def _history_request(history: Any, engine: Any) -> tuple:
     """``(record, keep)`` for a solve's ``history=`` value.
 
@@ -176,6 +312,17 @@ def _history_request(history: Any, engine: Any) -> tuple:
         ConfigurationError: If ``history`` asks for a record and ``engine``
             cannot keep one.
     """
+    if isinstance(history, Pause):
+        inner, keep = _history_request(history.history, engine)
+        return (
+            Pause(
+                history=inner,
+                record=history.record,
+                resumes=jnp.asarray(history.resumes, dtype=bool),
+                limit=jnp.asarray(history.limit, dtype=jnp.int32),
+            ),
+            keep,
+        )
     if history is None or history is False:
         return None, False
     if history is not True and not isinstance(history, SolveHistory):
@@ -331,6 +478,12 @@ def run_engine(engine, problem, t0, t1, y0, saveat, cfg: DriverConfig) -> Soluti
     # configuration and enters the compiled solve as an argument, so solves
     # that continue and solves that start afresh share one program.
     history_in, keep_history = _history_request(cfg.history, engine)
+    if isinstance(history_in, Pause) and (composable or not adjoint.is_forward_only):
+        raise ConfigurationError(
+            "a solve pauses and resumes in the forward-only step loop only; got the adjoint "
+            f"{type(adjoint).__name__}. Solve without history=Pause(...) to differentiate "
+            "in reverse mode."
+        )
 
     theta = cfg.theta if cfg.theta is not None else problem.default_theta()
     # Numeric parameter leaves ride the traced side of the compile cache, so a
@@ -684,25 +837,37 @@ def _solve_core(
     by construction -- the resolved values arrive as ``theta`` /
     ``control0`` -- and a per-row absolute tolerance arrives as
     ``atol_rows`` (the initialization reinstates it as ``cfg.atol``). A
-    history to continue from arrives as ``history_in``.
+    history to continue from arrives as ``history_in``; a
+    [Pause][diff_soup.timestepping.vsvo.common.driver.Pause] there runs the
+    loop to its limit, from its record when it resumes.
     """
-    init_state = _loop_init(
-        engine,
-        problem,
-        cfg,
-        has_affect,
-        control_folds_theta,
-        ts_grid,
-        ts_output,
-        t0,
-        t1,
-        x0,
-        theta,
-        control0,
-        atol_rows,
-        dt0_value,
-        history_in,
-    )
+    pause = None
+    if isinstance(history_in, Pause):
+        pause, history_in = history_in, history_in.history
+
+    def start():
+        return _loop_init(
+            engine,
+            problem,
+            cfg,
+            has_affect,
+            control_folds_theta,
+            ts_grid,
+            ts_output,
+            t0,
+            t1,
+            x0,
+            theta,
+            control0,
+            atol_rows,
+            dt0_value,
+            history_in,
+        )
+
+    if pause is None or pause.record is None:
+        init_state = start()
+    else:
+        init_state = _start_unless_resumed(start, pause)
     record_decisions = not adjoint.is_forward_only and callable(
         getattr(engine, "decision_template", None)
     )
@@ -726,6 +891,14 @@ def _solve_core(
         record_decisions=record_decisions,
     )
 
+    if pause is not None:
+        # The plain early-exit loop, stopped at the pause's limit. Forward-mode
+        # differentiable; run_engine refuses a pause in reverse mode.
+        final = _paused_loop(cond_fun, body_fun, init_state, pause)
+        sol = _finalize(
+            engine, problem, cfg, adjoint, has_affect, control_folds_theta, ts_grid, init_state, final
+        )
+        return _paused_solution(sol, engine, cfg, init_state, final, pause)
     if adjoint.is_forward_only:
         # True early-exit primal; forward-mode (JVP) differentiable. The
         # custom-JVP wrapper only turns reverse mode into a public error.

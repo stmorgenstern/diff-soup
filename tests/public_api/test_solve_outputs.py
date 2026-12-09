@@ -493,6 +493,200 @@ def test_a_schedule_step_budget_bounds_each_segment_and_not_the_schedule():
     )
 
 
+_EXECUTIONS = []
+
+
+def _counted_oscillator():
+    """A unit oscillator driven by a current, one period per unit time, whose right-hand side
+    counts its executions in ``_EXECUTIONS``: one per execution of a batch of lanes. Builds of
+    the same structure share one problem, so every build counts in that one list."""
+    spec = ds.problem("counted_oscillator").domain(
+        "line", ds.cartesian_grid_1d(1, 0.0, 1.0, method="fvm")
+    )
+    spec.field("a", mass="differential", scale=1.0, init=lambda x: jnp.ones_like(x))
+    spec.field("v", mass="differential", scale=1.0, init=lambda x: jnp.zeros_like(x))
+    spec.global_var("I_cell", initial=0.0, mass="algebraic")
+    spec.observe.scalar(name="position", fn=lambda q: jnp.mean(q.a))
+    spec.observe.scalar(name="current", fn=lambda q: q["I_cell"])
+    spec.equation(writes="a", reads=("v",))(lambda q: 2.0 * jnp.pi * q.v)
+
+    @spec.equation(writes="v", reads=("a", "I_cell"))
+    def pull(q):
+        jax.debug.callback(lambda: _EXECUTIONS.append(None))
+        return -2.0 * jnp.pi * q.a + q["I_cell"]
+
+    spec.control.operational(
+        name="terminal", current="current", voltage="position", current_unknown="I_cell"
+    )
+    return spec.build()
+
+
+def test_schedules_in_one_vmap_go_through_their_segments_each_at_its_own_pace():
+    """Under jax.vmap, a schedule of one hold over eight periods and one of four holds of two
+    periods each take the steps they take alone, and the batch runs the right-hand side little
+    more often than the second schedule does alone: a lane goes on to its next segment when its
+    own segment ends instead of waiting for the other lane to end that segment."""
+    problem = _counted_oscillator()
+    modes = problem.operational_modes()
+    long = ds.schedule_arrays(ds.Schedule([ds.Segment(current=0.1, duration=8.0)]), modes)
+    short = ds.Schedule([ds.Segment(current=c, duration=2.0) for c in (0.1, -0.1, 0.1, -0.1)])
+    lanes = (long.padded(4), ds.schedule_arrays(short, modes))
+
+    def solve(schedule):
+        return ds.solve_schedule(
+            problem,
+            ds.JIDA(linear="dense", **_FINE),
+            schedule,
+            jnp.asarray([1.0, 0.0, 0.0]),
+            t0=0.0,
+            t_end=8.0,
+            times=jnp.linspace(1.0, 8.0, 8),
+        )[0]
+
+    batched = jax.jit(jax.vmap(solve))
+
+    def run(*schedules):
+        stacked = jax.tree_util.tree_map(lambda *leaves: jnp.stack(leaves), *schedules)
+        batched.lower(stacked).compile()
+        _EXECUTIONS.clear()
+        solution = batched(stacked)
+        jax.effects_barrier()
+        return solution, len(_EXECUTIONS)
+
+    alone = [run(schedule) for schedule in lanes]
+    both, executions = run(*lanes)
+    for lane, (solution, _) in enumerate(alone):
+        assert int(both.stats.trial_steps[lane]) == int(solution.stats.trial_steps[0])
+        np.testing.assert_array_equal(both.ys[lane], solution.ys[0])
+    # measured 2,098 executions together against 1,571 and 1,833 alone (14 % more than the
+    # second), where 4f5f6bd gave 2,771 against 1,558 and 1,820 (52 % more), workstation CPU
+    # 2026-12-09, pytest -k at_its_own_pace
+    assert executions <= 1.25 * max(count for _, count in alone)
+
+
+def test_a_lane_paused_every_few_attempts_builds_its_start_only_where_a_segment_starts():
+    """A lane alone, as a batch of one under jax.vmap, through four holds paused every seven
+    attempts (about fifty pauses in each hold) takes the attempts and gives the samples of the
+    unpaused solve, and runs the right-hand side little more often: a solve that resumes does
+    not build the consistent start it would discard."""
+    problem = _counted_oscillator()
+    holds = ds.schedule_arrays(
+        ds.Schedule([ds.Segment(current=c, duration=2.0) for c in (0.1, -0.1, 0.1, -0.1)]),
+        problem.operational_modes(),
+    )
+    lane = jax.tree_util.tree_map(lambda leaf: leaf[None], holds)
+
+    def run(**pause):
+        def solve(schedule):
+            return ds.solve_schedule(
+                problem,
+                ds.JIDA(linear="dense", **_FINE),
+                schedule,
+                jnp.asarray([1.0, 0.0, 0.0]),
+                t0=0.0,
+                t_end=8.0,
+                times=jnp.linspace(1.0, 8.0, 8),
+                **pause,
+            )[0]
+
+        batched = jax.jit(jax.vmap(solve))
+        batched.lower(lane).compile()
+        _EXECUTIONS.clear()
+        solution = batched(lane)
+        jax.effects_barrier()
+        return solution, len(_EXECUTIONS)
+
+    (unpaused, once), (paused, often) = run(pause_every=None), run(pause_every=7)
+    assert once > int(unpaused.stats.trial_steps[0])
+    assert int(paused.stats.trial_steps[0]) == int(unpaused.stats.trial_steps[0])
+    np.testing.assert_array_equal(paused.ys, unpaused.ys)
+    # measured 2,033 executions paused against 1,820 unpaused (1,515 attempts), where the solve
+    # that built and discarded its start at each pause ran 3,311, workstation CPU 2026-12-09,
+    # pytest -k only_where_a_segment_starts
+    assert often <= 1.25 * once
+
+
+def test_reverse_mode_through_a_schedule_under_the_forward_only_adjoint_names_the_others():
+    """jax.grad through a schedule of two holds, solved by the default forward-only adjoint,
+    stops with the message that names the adjoints for reverse mode."""
+    problem = operational_cell().build()
+    holds = ds.schedule_arrays(
+        ds.Schedule([ds.Segment(current=0.5, duration=0.3), ds.Segment(current=1.5, duration=0.4)]),
+        problem.operational_modes(),
+    )
+
+    def summed(y0):
+        solution, _ = ds.solve_schedule(
+            problem,
+            ds.JIDA(linear="dense", **_RESISTANCE),
+            holds,
+            y0,
+            t0=0.0,
+            t_end=0.7,
+            times=jnp.asarray([0.5, 0.7]),
+        )
+        return jnp.sum(solution.ys[:, 0])
+
+    with pytest.raises(ValueError, match="CheckpointAdjoint"):
+        jax.grad(summed)(jnp.concatenate([jnp.full((4,), 2.0), jnp.zeros((1,))]))
+
+
+def test_forward_mode_through_a_schedule_paused_inside_its_segments_is_the_unpaused_solve():
+    """jax.jacfwd in the decay rate through a schedule of three holds of about sixty attempts
+    each agrees with central differences. Paused every seven attempts, so that each hold pauses
+    several times, the solve takes the attempts and gives the samples and the derivatives of the
+    unpaused solve, to the bit; and under jax.vmap over two lanes of different schedules and
+    rates, each lane gives what it gives alone, unpaused."""
+    problem = operational_cell(decay=0.8).build()
+    modes = problem.operational_modes()
+    theta = ds.default_theta(problem)
+    y0 = jnp.concatenate([jnp.full((4,), 2.0), jnp.zeros((1,))])
+    holds = (((0.5, 0.3), (1.5, 0.4), (-0.5, 0.3)), ((1.0, 0.6), (0.2, 0.4)))
+    schedules = tuple(
+        ds.schedule_arrays(
+            ds.Schedule([ds.Segment(current=c, duration=d) for c, d in segments]), modes
+        ).padded(3)
+        for segments in holds
+    )
+    rates = jnp.asarray([0.8, 0.6])
+
+    def solve(rate, schedule, **pause):
+        at_rate = jax.tree_util.tree_map(lambda leaf: jnp.where(leaf == 0.8, rate, leaf), theta)
+        solution, _ = ds.solve_schedule(
+            problem,
+            ds.JIDA(linear="dense", **_RESISTANCE),
+            schedule,
+            y0,
+            t0=0.0,
+            t_end=1.0,
+            times=jnp.asarray([0.2, 0.5, 0.7, 0.9, 1.0]),
+            theta=at_rate,
+            **pause,
+        )
+        return solution.ys[:, 0], (solution.ys[:, 0], solution.stats.trial_steps)
+
+    def slopes(rate, schedule, **pause):
+        """The derivatives in the rate, the samples and the attempts."""
+        return jax.jacfwd(solve, has_aux=True)(rate, schedule, **pause)
+
+    def assert_same(one, other):
+        for got, expected in zip(jax.tree_util.tree_leaves(one), jax.tree_util.tree_leaves(other)):
+            np.testing.assert_array_equal(got, expected)
+
+    h = 1e-4
+    central = (solve(rates[0] + h, schedules[0])[0] - solve(rates[0] - h, schedules[0])[0]) / (2 * h)
+    # measured 1.5e-6 relative, workstation CPU 2026-12-09
+    np.testing.assert_allclose(slopes(rates[0], schedules[0])[0], central, rtol=1e-5)
+    alone = [slopes(rate, schedule, pause_every=None) for rate, schedule in zip(rates, schedules)]
+    # measured 177 attempts: about eight pauses in each hold
+    assert int(alone[0][1][1]) > 3 * 2 * 7
+    assert_same(slopes(rates[0], schedules[0], pause_every=7), alone[0])
+    stacked = jax.tree_util.tree_map(lambda *leaves: jnp.stack(leaves), *schedules)
+    both = jax.vmap(lambda rate, schedule: slopes(rate, schedule, pause_every=7))(rates, stacked)
+    for lane, own in enumerate(alone):
+        assert_same(jax.tree_util.tree_map(lambda leaf: leaf[lane], both), own)
+
+
 def _van_der_pol():
     return ds.MassProblem(
         rhs=lambda t, y, theta, control: jnp.stack(

@@ -16,6 +16,8 @@ from diff_soup._solution import RESULT
 from diff_soup.problem.implicit import solver_view
 from diff_soup.timestepping import ControlState
 from diff_soup.timestepping.event_records import TerminalRecord
+from diff_soup.timestepping.vsvo.common._driver_ad import _forward_only_tangent_p
+from diff_soup.timestepping.vsvo.common.driver import Pause
 from diff_soup.timestepping.vsvo.solution import Solution, SolveHistory
 
 # A segment that does not run still executes one solve, because under ``vmap``
@@ -208,6 +210,51 @@ def _merge(merged: Any, part: Any, take: Any, count: int) -> Any:
 #: The step budget of a segment whose solver names none.
 _DEFAULT_MAX_STEPS = 10_000
 
+#: The attempts after which a segment's solve pauses, so that the lanes of a
+#: batch go through their segments each on its own (``solve_schedule``).
+_PAUSE_EVERY = 100
+
+
+def _forward_only(adjoint: Any, solver: Any) -> bool:
+    """Whether the solve runs the forward-only step loop, the one that pauses."""
+    chosen = adjoint if adjoint is not None else getattr(solver, "adjoint", None)
+    if chosen is None:
+        return True
+    return bool(getattr(chosen, "is_forward_only", False)) and not bool(
+        getattr(chosen, "composable", False)
+    )
+
+
+def _marked(tree: Any) -> Any:
+    """``tree`` with each floating array through the forward-only loop's tangent marker.
+
+    Values and forward-mode derivatives are unchanged; reverse mode stops at the
+    marker with the message a forward-only solve gives, before it reaches a
+    while loop JAX cannot differentiate in reverse mode.
+    """
+    return jax.tree_util.tree_map(
+        lambda leaf: _forward_only_tangent_p.bind(leaf) if eqx.is_inexact_array(leaf) else leaf,
+        tree,
+    )
+
+
+def _as_pause(pause_every: Any) -> Optional[int]:
+    """``pause_every`` as a positive whole number of attempts, or ``None``.
+
+    Raises:
+        TypeError: If it is neither ``None`` nor a whole number.
+        ValueError: If it is not positive.
+    """
+    if pause_every is None:
+        return None
+    if isinstance(pause_every, (bool, np.bool_)) or not isinstance(
+        pause_every, (int, np.integer)
+    ):
+        raise TypeError(f"pause_every is a whole number of attempts or None; got {pause_every!r}.")
+    if int(pause_every) < 1:
+        raise ValueError(f"pause_every must be at least 1 attempt; got {pause_every!r}.")
+    return int(pause_every)
+
 
 def solve_schedule(
     problem: Any,
@@ -223,6 +270,7 @@ def solve_schedule(
     dt0: Any = None,
     max_steps: Optional[int] = None,
     entries: Optional[tuple] = None,
+    pause_every: Optional[int] = _PAUSE_EVERY,
 ) -> tuple[Solution, SegmentEnds]:
     """Solve the segments of a schedule one after another and merge their samples.
 
@@ -269,10 +317,17 @@ def solve_schedule(
     target_origin=<its start>)``; its consistent initialization reads the
     target at ``tau = 0``.
 
-    With more than one segment the segments run inside ``jax.lax.scan``, so the
-    program holds one solve whatever the capacity. A segment that does not run
-    still executes a short solve whose outputs are discarded and whose work is
-    not counted. Inside the scan the solve cannot see a differentiation applied
+    With more than one segment the program holds one solve whatever the
+    capacity. A segment that does not run still executes a short solve whose
+    outputs are discarded and whose work is not counted. In the forward-only
+    step loop (no reverse adjoint) a segment's solve pauses every
+    ``pause_every`` attempts and resumes where it stopped, inside a
+    ``jax.lax.while_loop`` over the pieces: under ``jax.vmap`` each lane goes on
+    to its next segment when its own segment ends, instead of waiting for every
+    lane to end that segment, and a lane waits at most ``pause_every``
+    attempts. A paused solve resumes its whole step loop, so the attempts are
+    those of the solve that does not pause. Otherwise, and with
+    ``pause_every=None``, the segments run inside ``jax.lax.scan``. Inside the scan the solve cannot see a differentiation applied
     around it: reverse mode then differentiates through JAX's transposition of
     the forward rule. Every number may be traced; the function is valid under
     ``jax.jit``, ``jax.vmap``, ``jax.jacfwd``, and ``jax.grad`` with a reverse
@@ -321,6 +376,9 @@ def solve_schedule(
         entries: The entries of the field unknowns each sample stores, as
             ``SaveAt(entries=...)``; the merged ``ys`` then has one column per
             entry. ``None`` stores them all.
+        pause_every: The attempts after which a segment's solve pauses and
+            resumes, in the forward-only step loop; ``None`` solves each
+            segment in one piece.
 
     Returns:
         ``(solution, ends)``: the merged ``Solution`` and the
@@ -338,6 +396,7 @@ def solve_schedule(
     if max_steps is None:
         max_steps = getattr(solver, "max_steps", None)
         max_steps = _DEFAULT_MAX_STEPS if max_steps is None else int(max_steps)
+    pause_every = _as_pause(pause_every)
     if not isinstance(schedule, ScheduleArrays):
         raise TypeError(
             f"schedule must be a ScheduleArrays; got {type(schedule).__name__}. Lower a "
@@ -416,8 +475,9 @@ def solve_schedule(
         )
         return solution, start, end, stop, run
 
-    def step(carry, segment):
-        index, mode, target, _, _, carries, terms = segment
+    def options(carry, segment):
+        """The solve keywords of ``segment`` after ``carry``, and whether it continues."""
+        carries = segment[5]
         if with_history:
             # A segment that continues takes the integrator's state from the
             # history the last segment that ran ended with.
@@ -434,7 +494,12 @@ def solve_schedule(
         else:
             continues = jnp.zeros((), dtype=bool)
             extra = {} if dt0 is None else {"dt0": dt0}
-        solution, start, end, stop, run = segment_solve(carry, segment, **extra)
+        return extra, continues
+
+    def advance(carry, segment, solved_segment, continues):
+        """What ``segment``'s ended solve hands to the next, and its per-segment record."""
+        index, mode, target, _, _, _, terms = segment
+        solution, start, end, stop, run = solved_segment
         solved = jnp.asarray(solution.ok, dtype=bool)
         failed_here = run & jnp.logical_not(solved)
         terminal = solution.terminal
@@ -489,6 +554,85 @@ def solve_schedule(
         )
         return following, (run, stats, terminal, run & continues)
 
+    def step(carry, segment):
+        extra, continues = options(carry, segment)
+        return advance(carry, segment, segment_solve(carry, segment, **extra), continues)
+
+    def in_pieces(initial):
+        """The segments in pieces of at most ``pause_every`` attempts, each lane on its own.
+
+        One ``jax.lax.while_loop`` runs a piece of the current segment's solve
+        per iteration. A piece that stops at its limit hands its step loop to
+        the next piece of the same segment; a piece that ends the segment (or
+        a segment that does not run) hands on as one step of the scan does, and
+        the lane moves to the next segment.
+        """
+
+        def piece(carry, segment, record, resumes):
+            extra, continues = options(carry, segment)
+            done = jnp.zeros((), jnp.int32) if record is None else record.state.step
+            pause = Pause(
+                history=extra.pop("history", None),
+                record=record,
+                resumes=resumes,
+                limit=jnp.where(resumes, done, 0) + pause_every,
+            )
+            if record is not None:
+                # A piece that resumes builds no start unless another lane of its batch
+                # starts (the solve builds the start only where a lane starts); then the
+                # start is discarded, so build it from the consistent state the segment
+                # started from, which is cheap.
+                start = record.entry[2].astype(dtype)
+                if units is not None:
+                    start = start.at[:n_u].set(
+                        units[1].astype(dtype) + units[0].astype(dtype) * start[:n_u]
+                    )
+                carry = carry._replace(y=jnp.where(resumes, start, carry.y))
+            return segment_solve(carry, segment, history=pause, **extra), continues
+
+        def ended(solved):
+            """The solved segment with its solution's own history in place of its loop."""
+            solution = solved[0]
+            own = eqx.tree_at(
+                lambda s: s.history,
+                solution,
+                solution.history.history,
+                is_leaf=lambda leaf: leaf is None,
+            )
+            return (own,) + tuple(solved[1:])
+
+        def shapes():
+            solved, continues = piece(initial, first_segment, None, jnp.zeros((), dtype=bool))
+            return solved[0].history, advance(initial, first_segment, ended(solved), continues)[1]
+
+        record_shapes, written_shapes = jax.eval_shape(shapes)
+        record0 = jax.tree_util.tree_map(lambda leaf: jnp.zeros(leaf.shape, leaf.dtype), record_shapes)
+        written0 = jax.tree_util.tree_map(
+            lambda leaf: jnp.zeros((count,) + leaf.shape, leaf.dtype), written_shapes
+        )
+
+        def body(loop):
+            at, carry, record, resumes, written = loop
+            segment = jax.tree_util.tree_map(lambda values: values[at], segments)
+            # A lane past its last segment turns with the batch but keeps its carry:
+            # it resumes its ended loop, which takes no step and starts nothing.
+            solved, continues = piece(carry, segment, record, resumes | (at >= count))
+            looped = solved[0].history
+            run = solved[4]
+            paused = run & looped.paused
+            following, row = advance(carry, segment, ended(solved), continues)
+            carry = jax.tree_util.tree_map(
+                lambda held, moved: jnp.where(paused, held, moved), carry, following
+            )
+            written = jax.tree_util.tree_map(
+                lambda rows, one: rows.at[at].set(jnp.where(paused, rows[at], one)), written, row
+            )
+            return jnp.where(paused, at, at + 1), carry, looped, paused, written
+
+        loop0 = (jnp.zeros((), jnp.int32), initial, record0, jnp.zeros((), dtype=bool), written0)
+        _, final, _, _, written = jax.lax.while_loop(lambda loop: loop[0] < count, body, loop0)
+        return final, written
+
     def codes():
         return jnp.full((samples_count,), -1, dtype=jnp.int32)
 
@@ -529,6 +673,15 @@ def solve_schedule(
     if count == 1:
         final, per_segment = step(initial, first_segment)
         per_segment = jax.tree_util.tree_map(lambda leaf: jnp.expand_dims(leaf, 0), per_segment)
+    elif pause_every is not None and _forward_only(adjoint, solver):
+        # What the pieces read passes the marker first, so reverse mode stops
+        # with the forward-only solve's message and not with JAX's.
+        theta, times, t_end, idle, dt0, segments, initial = _marked(
+            (theta, times, t_end, idle, dt0, segments, initial)
+        )
+        if carrying:
+            base_step = _marked(base_step)
+        final, per_segment = in_pieces(initial)
     else:
         final, per_segment = jax.lax.scan(step, initial, segments)
     ran, stats, terminals, continued = per_segment

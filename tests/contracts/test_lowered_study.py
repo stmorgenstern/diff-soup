@@ -1237,9 +1237,14 @@ def test_the_gain_ratio_compares_costs_of_requests_without_derivatives_only():
     np.testing.assert_allclose(fit.params, m, rtol=0.0, atol=1e-6)
 
 
-def _stiff_schedule_study():
+_HOLDS = ((1.0, 3), (0.0, 2), (-1.0, 3), (0.0, 2))
+
+
+def _stiff_schedule_study(schedules=None):
     """A stiff relaxation on twelve cells under a schedule of current holds and rests, three
-    shared parameters, solved by JIDA: its first step has a leading coefficient of 2e8."""
+    shared parameters, solved by JIDA: its first step has a leading coefficient of 2e8.
+    ``schedules`` maps experiment ids to their segments' ``(current, duration)``, one experiment
+    per entry on one model; ``None`` is the one experiment ``stiff`` under ``_HOLDS``."""
     from diff_soup.domains import cartesian_grid_1d
 
     n = 12
@@ -1266,28 +1271,31 @@ def _stiff_schedule_study():
     spec.control.operational(
         name="terminal", current="current", voltage="voltage", current_unknown="I_cell"
     )
-    holds = [
-        ds.Segment(current=c, duration=d) for c, d in ((1.0, 3), (0.0, 2), (-1.0, 3), (0.0, 2))
-    ]
+    model = spec.build()
     times = np.linspace(0.5, 10.0, 20)
-    experiment = inf.Experiment(
-        model=spec.build(),
-        solver=ds.JIDA(**_STIFF_SOLVER),
-        t_span=(0.0, 10.0),
-        initial_state=jnp.concatenate([jnp.full((2 * n,), 0.5), jnp.zeros((1,))]),
-        measurements=(
-            inf.Measurement(
-                "voltage",
-                times,
-                0.2 + 0.01 * np.sin(times),
-                observe="voltage",
-                likelihood=inf.Gaussian(sigma=0.01),
+    experiments = tuple(
+        inf.Experiment(
+            model=model,
+            solver=ds.JIDA(**_STIFF_SOLVER),
+            t_span=(0.0, 10.0),
+            initial_state=jnp.concatenate([jnp.full((2 * n,), 0.5), jnp.zeros((1,))]),
+            measurements=(
+                inf.Measurement(
+                    "voltage",
+                    times,
+                    0.2 + 0.01 * np.sin(times),
+                    observe="voltage",
+                    likelihood=inf.Gaussian(sigma=0.01),
+                ),
             ),
-        ),
-        schedule=ds.Schedule(holds),
-        id="stiff",
+            schedule=ds.Schedule([ds.Segment(current=c, duration=d) for c, d in segments]),
+            id=name,
+        )
+        for name, segments in (schedules or {"stiff": _HOLDS}).items()
     )
-    return ds.lower(inf.Study((experiment,), parameters=ds.ParameterSet(shared=handles)))
+    return ds.lower(
+        inf.Study(experiments, parameters=ds.ParameterSet(shared=handles), independent=True)
+    )
 
 
 _STIFF = {"D": 0.3, "k": 200.0, "g": 1.5}
@@ -1313,6 +1321,28 @@ def test_a_blocks_request_takes_the_steps_and_cost_of_a_value_request_and_both_r
     # (one unit in the last place, 1.1e-16 relative, the same 551 steps) on the B200 in a run of
     # the whole file, equal alone (2026-12-08); 1e-14 allows about 90 such units.
     np.testing.assert_allclose([cost for cost, _ in found], found[0][0], rtol=1e-14, atol=0)
+
+
+def test_records_with_constant_and_varying_targets_share_one_bucket_and_step_as_alone():
+    """A record whose current ramps (a target of degree one) and one whose current is held
+    (constant targets) run in one bucket: the held record's terms are padded with zeros, so in
+    the batch it takes the accepted steps and gives the cost it gives alone."""
+    from diff_soup.optimization.inference import engine
+
+    ramp = ((1.0, 3), ((0.0, 0.2), 2), (-1.0, 3), (0.0, 2))
+    both = _stiff_schedule_study({"ramp": ramp, "held": _HOLDS})
+    assert [tuple(bucket.lanes) for bucket in both.plan().buckets] == [("ramp", "held")]
+    found = {}
+    for name, study in (("both", both), ("alone", _stiff_schedule_study({"held": _HOLDS}))):
+        study.prepare(modes=("value",))
+        r = study.evaluate(engine.Request(mode="value", points=np.asarray(study.x0)))
+        lane = list(r.lane_ids).index("held")
+        found[name] = (float(np.asarray(r.cost)[0, lane]), int(np.asarray(r.work.accepts)[0, lane]))
+    assert found["both"][1] == found["alone"][1]
+    # measured equal to the last bit (4032.5748208479613, 552 steps, in the batch and alone) where
+    # the base put the two records in two buckets, workstation CPU 2026-12-09, pytest -k
+    # share_one_bucket; 1e-12 leaves room for a batch of two summing in another order on a card.
+    np.testing.assert_allclose(found["both"][0], found["alone"][0], rtol=1e-12, atol=0)
 
 
 class _StopAtAttempt(inf.Callback):
