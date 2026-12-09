@@ -635,6 +635,13 @@ def ida_corrector(
             )
         )
 
+    def _kept_lanes(pred):
+        """``pred`` on the lanes the step loop keeps. A lane it does not keep may hold any values
+        (zeros where the conditionals skipped its branch), so it asks no backend to factor them."""
+        return pred if live is None else pred & jnp.asarray(live, jnp.bool_)
+
+    setup_asks = _kept_lanes(call_lsetup)
+
     # A forward loop whose storage holds the held matrix goes through one branch:
     # a gate-closed attempt then passes the matrix on untouched, without a copy
     # for each conditional it would otherwise cross.
@@ -663,7 +670,7 @@ def ida_corrector(
 
             def _setup_held(_operand):
                 (a_new, *rest), fydot_new, njac_new = _primary_pack(None)
-                refreshed = refactor_held(held_frozen, a_new, call_lsetup, linear=linear)
+                refreshed = refactor_held(held_frozen, a_new, setup_asks, linear=linear)
                 return refreshed, tuple(rest), fydot_new, njac_new
 
             call_native = call_lsetup | jnp.logical_not(jnp.asarray(held_current, jnp.bool_))
@@ -972,7 +979,7 @@ def ida_corrector(
         b_use,
         c_use,
         d_use,
-        call_lsetup,
+        setup_asks,
         cache_in,
         factor_key0,
     )
@@ -1009,7 +1016,7 @@ def ida_corrector(
         # a batch that runs the branch without needing it keeps its held
         # factor.
         held_r, solve_r, du_b_r, schur_solve_r, cache_r, dub_r, sb_r = _linearize(
-            held1, a_r, b_r, c_r, d_r, need_retry, cache1, factor_key_retry
+            held1, a_r, b_r, c_r, d_r, _kept_lanes(need_retry), cache1, factor_key_retry
         )
         carry_r = _run_loop(
             solve_r,
