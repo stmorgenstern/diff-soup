@@ -5,8 +5,10 @@ conditionals hand a finished record unspecified values: when every record still 
 assembles its matrix fresh, the branch that would recompose a finished record's matrix is
 skipped, and that record receives an all-zero matrix. The fault was that the corrector's
 factor request was not masked by the loop's ``live`` flag, so a finished record whose last
-setup gate was open asked the backend to factor those zeros. On cuDSS each such request
-failed the batch's status check and cost a rescue, a new analysis and a singular verdict. A
+setup gate was open asked the backend to factor those zeros, in the setup and, where the
+precision ladder factors outside it, in the first sweep; and a finished record whose frozen sweep
+had failed asked for the retry's factorization. On cuDSS each zero request failed the batch's
+status check and cost a rescue, a new analysis and a singular verdict. A
 recording dense backend shows here that no factorization is asked with an all-zero matrix, and
 that the record that ends early asks for exactly the factorizations it asks for alone.
 """
@@ -17,6 +19,8 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
+
 import diff_soup as ds
 from diff_soup.linear import Dense, SparseTopology
 from tests.support.counts import Tally
@@ -25,7 +29,7 @@ from tests.support.counts import Tally
 _TOL = {"rtol": 1e-3, "atol": 1e-5}
 
 
-def _switched_chain(n: int = 4):
+def _switched_chain(n: int = 4, precision=None):
     """A bordered chain whose decay rate jumps a hundredfold near ``t = 0.2``.
 
     ``u_i' = -k(t) u_i`` with ``k = theta (1 + 100 sigmoid((t - 0.2) / 0.02))``;
@@ -64,6 +68,7 @@ def _switched_chain(n: int = 4):
             dy_values=lambda t, y, ydot, theta, control: matrix(t, y, ydot, theta, control, 0.0),
             combined_values=matrix,
         ),
+        precision=precision,
     )
     return problem, jnp.concatenate([jnp.linspace(0.5, 1.0, n), jnp.zeros((n + 1,))])
 
@@ -88,16 +93,18 @@ class _RecordingDense(Dense):
         return kept, lu, piv, status, order
 
 
-#: The record that ends early (rate 5, to t = 0.08) and the one that crosses the switch (rate 8,
-#: to t = 0.5). Before the fix the first, once finished, asked for a factorization of an all-zero
-#: matrix twice on 0ff60d7 and three times on 8c851c3 (measured 9 Dec 2026).
-_EARLY, _LATE = (5.0, 0.08), (8.0, 0.5)
+#: Pairs of (rate, end) records, the first ending early. In the first, before the fix, the
+#: finished record asked for a factorization of an all-zero matrix in the setup (three times on
+#: 8c851c3), and on the adaptive ladder in the first sweep (three times on 5cb12cd); in the second
+#: it asked for factorizations of real values in the retry of a failed sweep (9 asks batched
+#: against 8 alone on 5cb12cd, in both precision modes). Measured 9 Dec 2026.
+_PAIRS = {"setup": [(5.0, 0.08), (8.0, 0.5)], "retry": [(12.0, 0.08), (8.0, 0.5)]}
 
 
-def _asks(records):
+def _asks(records, precision=None):
     tally = Tally()
     solver = ds.JIDA(linear=_RecordingDense(tally=tally), **_TOL)
-    problem, y0 = _switched_chain()
+    problem, y0 = _switched_chain(precision=precision)
 
     def end(rate, t1):
         return ds.pdesolve(
@@ -113,9 +120,13 @@ def _asks(records):
     return tally.take()
 
 
-def test_finished_record_asks_no_factorization():
-    """No zero matrix is factored, and the early record asks in the batch what it asks alone."""
-    batched = _asks([_EARLY, _LATE])
-    alone = _asks([_EARLY])
+@pytest.mark.parametrize("pair", sorted(_PAIRS))
+@pytest.mark.parametrize("mode", ["fp64", "adaptive"])
+def test_finished_record_asks_no_factorization(mode, pair):
+    """No zero matrix is factored, and the early record asks in the batch what it asks alone, on
+    one precision and on the adaptive ladder (whose first sweep factors outside the setup's branch)."""
+    precision = ds.Precision(solve_mode=mode)
+    batched = _asks(_PAIRS[pair], precision)
+    alone = _asks(_PAIRS[pair][:1], precision)
     assert batched["zero_asks"] == 0
     assert batched["first_record_asks"] == alone["first_record_asks"]
