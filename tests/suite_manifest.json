@@ -3,7 +3,7 @@
     "test_files": 55,
     "test_functions": 550,
     "collected_tests": 949,
-    "source_lines": 19923
+    "source_lines": 19949
   },
   "tier_budgets": {
     "public_api": {
@@ -34,7 +34,7 @@
       "files": 2,
       "functions": 10,
       "collected": 19,
-      "lines": 524
+      "lines": 550
     },
     "validation": {
       "files": 1,
