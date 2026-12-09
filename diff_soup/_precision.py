@@ -97,7 +97,11 @@ class Precision(eqx.Module):
     forward_sensitivity_solve_mode: Literal["fp64", "fp32_ir", "fp32"] | None = None
     reverse_sensitivity_solve_mode: Literal["fp64", "fp32_ir", "fp32"] | None = None
     jacobian_values_dtype: DTypeSpec | None = eqx.field(converter=_canonical_dtype, default=None)
-    forward_sensitivity_refinement: int | None = None
+    # Added after studies were saved with this type: at its default it stays out of a study's
+    # fingerprint and bucket identities (statistics/_fingerprint.py, OMIT_AT_DEFAULT).
+    forward_sensitivity_refinement: int | None = eqx.field(
+        default=None, metadata={"fingerprint_omit_at_default": True}
+    )
 
     def __post_init__(self) -> None:
         """Store the factor mode a single-precision compute dtype actually runs.
