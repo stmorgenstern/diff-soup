@@ -1,9 +1,9 @@
 {
   "budgets": {
     "test_files": 55,
-    "test_functions": 572,
-    "collected_tests": 980,
-    "source_lines": 20898
+    "test_functions": 576,
+    "collected_tests": 984,
+    "source_lines": 20971
   },
   "tier_budgets": {
     "public_api": {
@@ -14,9 +14,9 @@
     },
     "contracts": {
       "files": 23,
-      "functions": 261,
-      "collected": 501,
-      "lines": 8756
+      "functions": 265,
+      "collected": 505,
+      "lines": 8829
     },
     "performance_contracts": {
       "files": 2,
@@ -285,10 +285,6 @@
       "feature": "Recipe handles: identity across same-named recipes, parameter schemas, field slices, structural copies, group-name resolution"
     },
     {
-      "file": "tests/contracts/test_implicit_layer.py",
-      "feature": "Implicit layer: root derivative exactness and policy invariance, consistent initialization and projection derivatives, the solver view cache"
-    },
-    {
       "file": "tests/contracts/test_linear_dense.py",
       "feature": "Linear contract, dense backend: factor lifetime, orientation, derivatives to every order, vmap, dtype, statuses, phased invalidation, typed refusals"
     },
@@ -423,6 +419,10 @@
     {
       "file": "tests/multi_device/test_study_reads_world.py",
       "feature": "Studies whose experiments read the handles they declare, fitted in a world of three processes launched by mpirun, against the one-process study with inert placeholders"
+    },
+    {
+      "file": "tests/contracts/test_implicit_layer.py",
+      "feature": "Implicit layer: root derivative exactness and policy invariance, consistent initialization and projection derivatives, the solver view cache, forward slopes that reuse the step's corrector factor"
     }
   ]
 }

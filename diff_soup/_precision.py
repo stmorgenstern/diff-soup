@@ -84,6 +84,10 @@ class Precision(eqx.Module):
         forward_sensitivity_solve_mode: Solve mode of forward sensitivities, inheriting `solve_mode` when `None`.
         reverse_sensitivity_solve_mode: Solve mode of the reverse sweep, inheriting `solve_mode` when `None`.
         jacobian_values_dtype: Dtype of the Jacobian entries alone, no wider than `compute_dtype`.
+        forward_sensitivity_refinement: `None` factors the exact matrix at each accepted step's root for the forward sensitivities. A count `n` solves them with the factorization the step's corrector already holds instead, then refines that solution `n` times against the exact matrix at the root.
+
+    Note:
+        With `forward_sensitivity_refinement=n`, the forward derivative of a step costs `n + 1` solves with the matrix the step's corrector already factored and `n` products with the matrix at the root, and no factorization; with `n = 0` the matrix at the root is not assembled at all. The derivative is then close to the exact one but not equal to it, so judge it by the direction it gives an optimizer, not by its last digits. Under an [ExecutionProfile][diff_soup.timestepping.vsvo.classes.ExecutionProfile] whose `jacobian_policy` is `"fresh_each_step"`, the corrector's matrix was assembled at this step's predicted state with this step's leading coefficient. Under the stock profile it may be several steps old and assembled at another leading coefficient; the solve rescales for that as the corrector does, but the unrefined derivative is further off. Only `JIDA` holds a matrix to offer; the other solvers, and `JIDA` on an iterative linear solver, factor the exact matrix as before. The reverse sweep always factors the transposed matrix exactly, since the step's factor is gone by the time the sweep reaches the step.
     """
 
     compute_dtype: DTypeSpec = eqx.field(converter=_canonical_dtype, default=jnp.float64)
@@ -93,6 +97,7 @@ class Precision(eqx.Module):
     forward_sensitivity_solve_mode: Literal["fp64", "fp32_ir", "fp32"] | None = None
     reverse_sensitivity_solve_mode: Literal["fp64", "fp32_ir", "fp32"] | None = None
     jacobian_values_dtype: DTypeSpec | None = eqx.field(converter=_canonical_dtype, default=None)
+    forward_sensitivity_refinement: int | None = None
 
     def __post_init__(self) -> None:
         """Store the factor mode a single-precision compute dtype actually runs.
@@ -120,6 +125,15 @@ class Precision(eqx.Module):
                     f"Precision.{field_name} must be None or one of "
                     f"{sorted(_SENSITIVITY_SOLVE_MODES)}; got {mode!r}."
                 )
+        steps = self.forward_sensitivity_refinement
+        if steps is not None and (
+            isinstance(steps, bool) or not isinstance(steps, (int, np.integer)) or steps < 0
+        ):
+            raise ConfigurationError(
+                "Precision.forward_sensitivity_refinement must be None (factor the exact matrix "
+                "at each root) or a nonnegative number of refinement steps; got "
+                f"{steps!r}."
+            )
         if self.adjoint_ir_tol is not None:
             try:
                 tol = float(self.adjoint_ir_tol)
@@ -355,6 +369,7 @@ def describe(precision: Precision) -> str:
         "forward_sensitivity_solve_mode",
         "reverse_sensitivity_solve_mode",
         "jacobian_values_dtype",
+        "forward_sensitivity_refinement",
     ):
         value = getattr(precision, name)
         if value != getattr(default, name):
@@ -375,6 +390,7 @@ def _replace(precision: Precision, **changes: Any) -> Precision:
             "forward_sensitivity_solve_mode",
             "reverse_sensitivity_solve_mode",
             "jacobian_values_dtype",
+            "forward_sensitivity_refinement",
         )
     }
     fields.update(changes)

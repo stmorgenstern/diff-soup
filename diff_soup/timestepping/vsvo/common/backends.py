@@ -119,16 +119,19 @@ def analyze_sensitivity(
             [LinearPlan][diff_soup.nonlinear._kkt.LinearPlan]).
 
     Returns:
-        The plan.
+        The plan. A forward plan carries the policy's
+        ``forward_sensitivity_refinement`` as its ``step_refinement``.
     """
     del backend
     selected = sensitivity_precision(precision, mode=mode)
+    refinement = getattr(precision, "forward_sensitivity_refinement", None)
     return LinearPlan(
         topology=topology,
         layout=layout,
         options=tuple(sorted((linear_analyze_options(selected) or {}).items())),
         precision=selected,
         border=int(border),
+        step_refinement=None if mode != "forward" or refinement is None else int(refinement),
     )
 
 

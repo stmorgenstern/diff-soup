@@ -49,6 +49,7 @@ iteration counts.
 
 from __future__ import annotations
 
+import dataclasses
 from typing import Any, NamedTuple, Optional
 
 import jax
@@ -66,6 +67,7 @@ from diff_soup.timestepping.vsvo.common.adaptive import (
     stagnation_flag,
 )
 from diff_soup.timestepping.vsvo.common.linear_ops import (
+    StepFactor,
     empty_held,
     held_solves,
     linearize,
@@ -1284,6 +1286,12 @@ def ida_corrector_root(
         sensitivity solve's matrix VALUE for a first derivative — the matrix's
         own tangent always rebuilds at the frozen root, keeping higher-order
         derivatives exact.
+
+        When the forward plan asks to reuse the step's factorization
+        (``step_refinement``) and the corrector's route is exact, the
+        offering also carries the matrix the corrector solved with, as a
+        [StepFactor][diff_soup.timestepping.vsvo.common.linear_ops.StepFactor]
+        with the corrector's rescale of an older matrix.
         """
         prec_rung = primal_args[5]
         root_ok = _ida_root_success(aux, prec_rung, detect_precision)
@@ -1295,12 +1303,29 @@ def ida_corrector_root(
             None,
             false_is_free=True,
         )
-        return problem.iteration_matrix_offering(
+        offering = problem.iteration_matrix_offering(
             fy_saved,
             fydot_saved,
             cj,
             root_ok,
         )
+        if getattr(sensitivity_analysis, "step_refinement", None) is None or linear.inexact:
+            return offering
+        held, b_out, c_out, d_out = aux.blocks_out
+        p_state = primal_args[0]
+        cj_matrix = jnp.where(p_state.nst == 0, cj, p_state.cjold)
+        scale = jnp.where(aux.nsetups > 0, 1.0, 2.0 / (1.0 + cj / cj_matrix))
+        step = StepFactor(
+            held=held,
+            b=b_out,
+            c=c_out,
+            d=d_out,
+            scale=scale.astype(aux.yy.dtype),
+            rung=prec_rung if linear.adaptive else None,
+            linear=linear,
+            regularization=_SCHUR_EPS,
+        )
+        return dataclasses.replace(offering, step_factor=step)
 
     yy, _ok, aux = problem.bind_step_root(
         backend,
