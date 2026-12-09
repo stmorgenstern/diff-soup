@@ -355,7 +355,7 @@ def batched_lanes(plan: Plan, joint: Any) -> BatchedLanes:
     """The lanes of a planned study, built on the host; nothing is compiled.
 
     Each bucket's lanes are padded to its frame class and, when they follow
-    schedules, to its segment class.
+    schedules, to its segment class and target degree.
 
     Args:
         plan: The plan of the study, from
