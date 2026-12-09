@@ -1,9 +1,9 @@
 {
   "budgets": {
     "test_files": 55,
-    "test_functions": 565,
-    "collected_tests": 972,
-    "source_lines": 20587
+    "test_functions": 566,
+    "collected_tests": 973,
+    "source_lines": 20632
   },
   "tier_budgets": {
     "public_api": {
@@ -20,9 +20,9 @@
     },
     "performance_contracts": {
       "files": 2,
-      "functions": 19,
-      "collected": 23,
-      "lines": 575
+      "functions": 20,
+      "collected": 24,
+      "lines": 620
     },
     "multi_device": {
       "files": 5,
